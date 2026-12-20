@@ -32,6 +32,12 @@ export const ROOM_CONFIGS: Record<MemoryRoom, RoomConfig> = {
     windowsill:  { capacity: null, decayRate: null,   description: '期盼、目标、憧憬' },
 };
 
+/** 检索读到旧档/远程异常房间时沿用提取入口的客厅兜底，不改写原始记录。 */
+export function resolveMemoryScoringRoom(room: unknown): MemoryRoom {
+    return typeof room === 'string' && Object.prototype.hasOwnProperty.call(ROOM_CONFIGS, room)
+        ? room as MemoryRoom : 'living_room';
+}
+
 export const ROOM_LABELS: Record<MemoryRoom, string> = {
     living_room: '客厅',
     bedroom:     '卧室',
@@ -61,6 +67,11 @@ export interface MemoryEntity {
     type?: 'person' | 'place' | 'organization' | 'project' | 'product' | 'account' | 'domain' | 'other';
     /** 第一版不自动推断别名，只消费已经明确存下来的别名。 */
     aliases?: string[];
+}
+
+export interface MemoryDateRange {
+    start: number;
+    end: number;
 }
 
 export interface MemoryNode {
@@ -117,6 +128,13 @@ export interface MemoryNode {
     eventBoxId?: string | null;  // 所属事件盒 ID，null/undefined = 独立记忆（"地上的球"）
     archived?: boolean;          // true = 已被压入 box summary，不再参与召回（可复活）
     isBoxSummary?: boolean;      // true = 此节点是某 EventBox 的压缩总结
+    /**
+     * 整合回忆（及合盒/解绑后保留的旧摘要）对应的原始事件日期区间（timestamp ms）。
+     * - `{ start, end }`：来自原始归档片段的事件日期，而不是整理执行时间；
+     * - `null`：曾为整合摘要但原始事件日期缺失或不完整，召回时省略日期（不退回用 createdAt 整理日）；
+     * - `undefined`：普通记忆，或未写入此字段的旧版盒摘要（旧版盒摘要召回时动态从 box.archivedMemoryIds 推算）。
+     */
+    summaryDateRange?: MemoryDateRange | null;
 
     // ─── 群聊记忆来源（独立管线，私聊代码不感知这两个字段） ─────────────
     /** 这条记忆来自哪个群（groupPipeline 提取时打上）；undefined = 来自私聊 */
@@ -209,8 +227,8 @@ export const EVENT_BOX_LIVE_HARD_CAP = 15;
 /** 盒内事件总数（archived + live）达到此值后封盒，之后的相关记忆另开新盒 */
 export const EVENT_BOX_SEAL_THRESHOLD = 12;
 
-/** summary 目标字数区间（prompt 引导，让模型尽量落在区间内）+ 硬上限（超过强制截断兜底）。
- *  目标上界低于硬上限，给「模型数不准字数」留缓冲——模型瞄着上界写、稍微超一点也不会被砍出「……」。 */
+/** summary 目标字数区间 + 二次精简触发线。HARD_MAX 名称为兼容现有引用保留，
+ *  不再是截断线：精简失败或仍超长时完整保存，召回读取全文。 */
 export const EVENT_BOX_SUMMARY_TARGET_MIN_CHARS = 400;
 export const EVENT_BOX_SUMMARY_TARGET_MAX_CHARS = 700;
 export const EVENT_BOX_SUMMARY_HARD_MAX_CHARS = 900;

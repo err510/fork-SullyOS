@@ -18,8 +18,10 @@
 import type { Message, CharacterProfile, GroupProfile } from '../../types';
 import type { EmbeddingConfig, MemoryNode, RemoteVectorConfig, MemoryVector } from './types';
 import type { LightLLMConfig } from './pipeline';
+import { readStoredMainApi, resolveAuxiliaryApi } from '../apiSlots';
 import { DB } from '../db';
 import { MemoryNodeDB, MemoryVectorDB, ensureFloat32 } from './db';
+import { deleteMemoryNode } from './deleteMemoryNode';
 import { getEmbeddings, cosineSimilarity } from './embedding';
 import { extractGroupMemoriesFromBuffer } from './groupExtraction';
 import { isMessageSemanticallyRelevant } from '../messageFormat';
@@ -28,7 +30,6 @@ import { isMessageSemanticallyRelevant } from '../messageFormat';
 const HOT_ZONE_SIZE_GROUP = 300;
 // export：群设置的成员记忆状态面板文案里引用「满 N 条自动触发」，不硬编码
 export const BUFFER_THRESHOLD_GROUP = 200;
-const PROCESS_RATIO = 0.85;
 const DEDUP_THRESHOLD = 0.9;
 
 const LAST_MSG_KEY_GROUP = (groupId: string) => `mp_lastMsgId_group_${groupId}`;
@@ -49,22 +50,24 @@ export function getGroupMemoryPalaceHighWaterMark(groupId: string): number {
     return getLastProcessedGroupId(groupId);
 }
 
-/** 全局记忆宫殿配置（自己读 localStorage，不调 pipeline.ts 的私有 getter） */
+/** 全局记忆宫殿配置：lightLLM 为空时自动回退到全局主对话 API（含预设引用实时解析） */
 function readGlobalMemoryPalaceConfig(): {
     embedding?: EmbeddingConfig;
     lightLLM?: LightLLMConfig;
 } {
+    let cfg: any = null;
     try {
         const raw = localStorage.getItem('os_memory_palace_config');
-        if (!raw) return {};
-        const cfg = JSON.parse(raw);
-        return {
-            embedding: cfg?.embedding?.baseUrl && cfg?.embedding?.apiKey ? cfg.embedding as EmbeddingConfig : undefined,
-            lightLLM: cfg?.lightLLM?.baseUrl && cfg?.lightLLM?.apiKey ? cfg.lightLLM as LightLLMConfig : undefined,
-        };
+        if (raw) cfg = JSON.parse(raw);
     } catch {
-        return {};
+        cfg = null;
     }
+    const mainApi = readStoredMainApi() ?? { baseUrl: '', apiKey: '', model: '' };
+    const resolvedLlm = resolveAuxiliaryApi(cfg?.lightLLM, mainApi);
+    return {
+        embedding: cfg?.embedding?.baseUrl && cfg?.embedding?.apiKey ? cfg.embedding as EmbeddingConfig : undefined,
+        lightLLM: resolvedLlm.baseUrl?.trim() && resolvedLlm.model?.trim() ? resolvedLlm as LightLLMConfig : undefined,
+    };
 }
 
 function readRemoteVectorConfig(): RemoteVectorConfig | undefined {
@@ -77,15 +80,18 @@ function readRemoteVectorConfig(): RemoteVectorConfig | undefined {
 }
 
 /**
- * 用成员的 embedding 配置（如果该成员有覆盖），否则用全局配置。
+ * 优先使用全局记忆宫殿 embedding 配置；仅当全局未配置时才兜底读旧版角色级别配置（与私聊 pipeline.ts 一致）。
  * 任何 member 没配 → 返回 null，调用方跳过该成员。
  */
-function getEmbeddingConfigForMember(member: CharacterProfile, fallbackGlobal?: EmbeddingConfig): EmbeddingConfig | null {
+function getEmbeddingConfigForMember(member: CharacterProfile, globalEmb?: EmbeddingConfig): EmbeddingConfig | null {
+    if (globalEmb?.baseUrl && globalEmb?.apiKey) {
+        return globalEmb;
+    }
     const charEmb = (member as any).embeddingConfig;
     if (charEmb?.baseUrl && charEmb?.apiKey) {
         return charEmb as EmbeddingConfig;
     }
-    return fallbackGlobal || null;
+    return null;
 }
 
 function generateGroupMemoryId(): string {
@@ -109,7 +115,8 @@ const processingLocks = new Set<string>();
 /**
  * 删除某个群的所有群记忆（成员各自存的副本一并清掉）
  *
- * 群被删除时调用：扫描全表，删除 groupId 匹配的 MemoryNode + 对应 MemoryVector。
+ * 群被删除时调用：扫描全表，groupId 匹配的节点逐条走 deleteMemoryNode（向量、关联、事件盒引用一并清）。
+ * 开了云端向量时，本机全部删完后再在后台一条一条删云端那一份：不同时发出几百个请求，也不让解散群聊等着云端。
  * 全表扫不快但删群是低频操作，可接受。
  */
 export async function deleteGroupMemoriesByGroupId(groupId: string): Promise<{ deleted: number }> {
@@ -127,14 +134,20 @@ export async function deleteGroupMemoriesByGroupId(groupId: string): Promise<{ d
         })();
         const targets = all.filter(n => n.groupId === groupId);
         if (targets.length === 0) return { deleted: 0 };
+        const remoteVectorConfig = readRemoteVectorConfig();
         for (const node of targets) {
             try {
-                await MemoryNodeDB.delete(node.id);
-                // 对应向量也删掉
-                await MemoryVectorDB.delete(node.id);
+                // 群已删除、没人可问：日度档案里若有备份，保留原始快照、只断开关联
+                await deleteMemoryNode(node.id, { archiveChoice: 'keep' });
             } catch (e: any) {
                 console.warn(`🗑️ [GroupPalace] 删除节点 ${node.id} 失败: ${e.message}`);
             }
+        }
+        if (remoteVectorConfig) {
+            void (async () => {
+                const { deleteVector } = await import('./supabaseVector');
+                for (const node of targets) await deleteVector(remoteVectorConfig, node.id).catch(() => false);
+            })().catch(() => {});
         }
         console.log(`🗑️ [GroupPalace] 删除群 ${groupId} 的群记忆 ${targets.length} 条`);
         return { deleted: targets.length };
@@ -214,13 +227,8 @@ export async function processGroupNewMessages(
             return { stored: 0, perMemberStored: {}, reason: 'threshold' };
         }
 
-        // 4. 取前 85%
-        const processCount = Math.ceil(buffer.length * PROCESS_RATIO);
-        const toProcess = buffer.slice(0, processCount);
-        const keptTail = buffer.length - processCount;
-        if (toProcess.length === 0) return { stored: 0, perMemberStored: {}, reason: 'threshold' };
-
-        console.log(`🏰 [GroupPalace] 群 ${group.name}：开始处理 ${toProcess.length} 条群消息（保留尾部 ${keptTail} 条）`);
+        const toProcess = buffer;
+        console.log(`🏰 [GroupPalace] 群 ${group.name}：开始处理 ${toProcess.length} 条群消息`);
         onProgress?.(`正在整理 ${toProcess.length} 条群消息...`);
 
         // 5. LLM 提取（第三人称草稿）

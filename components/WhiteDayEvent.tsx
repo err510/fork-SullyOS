@@ -21,7 +21,10 @@ import { CharacterProfile } from '../types';
 import { injectMemoryPalace } from '../utils/memoryPalace/pipeline';
 import { shareOrDownloadBlob } from '../utils/shareExport';
 import TokenImg from './os/TokenImg';
+import ApiSlotEditor from './settings/ApiSlotEditor';
+import { pickDialogueApi } from '../utils/characterApi';
 import { dataUrlToBlob, isImageValue, putImageBlob, resolveRefToDataUrl } from '../utils/blobRef';
+import { useConfirmDialog } from '../hooks/useConfirmDialog';
 
 // ============================================================
 // 美术资产配置（用户填入实际 PNG URL 后生效）
@@ -231,48 +234,7 @@ const WhiteDayPopup: React.FC<WhiteDayPopupProps> = ({ onView, onDismiss, onChec
 // API 配置内联组件（白色情人节版）
 // ============================================================
 const WhiteDayApiSetup: React.FC<{ onDone: () => void; onBack: () => void }> = ({ onDone, onBack }) => {
-    const { apiConfig, updateApiConfig, addToast, availableModels, setAvailableModels } = useOS();
-
-    const [localUrl, setLocalUrl] = useState(apiConfig.baseUrl);
-    const [localKey, setLocalKey] = useState(apiConfig.apiKey);
-    const [localModel, setLocalModel] = useState(apiConfig.model);
-    const [isLoadingModels, setIsLoadingModels] = useState(false);
-    const [statusMsg, setStatusMsg] = useState('');
-    const [showModelList, setShowModelList] = useState(false);
-
-    const handleSave = () => {
-        updateApiConfig({ baseUrl: localUrl, apiKey: localKey, model: localModel });
-        setStatusMsg('配置已保存');
-        addToast('API 配置已保存', 'success');
-        setTimeout(() => setStatusMsg(''), 2000);
-    };
-
-    const fetchModels = async () => {
-        if (!localUrl) { setStatusMsg('请先填写 URL'); return; }
-        setIsLoadingModels(true);
-        setStatusMsg('正在连接...');
-        try {
-            const baseUrl = localUrl.replace(/\/+$/, '');
-            const response = await fetch(`${baseUrl}/models`, {
-                method: 'GET',
-                headers: { 'Authorization': `Bearer ${localKey}`, 'Content-Type': 'application/json' }
-            });
-            if (!response.ok) throw new Error(`Status ${response.status}`);
-            const data = await safeResponseJson(response);
-            const list = data.data || data.models || [];
-            if (Array.isArray(list)) {
-                const models = list.map((m: any) => m.id || m);
-                setAvailableModels(models);
-                if (models.length > 0 && !models.includes(localModel)) setLocalModel(models[0]);
-                setStatusMsg(`获取到 ${models.length} 个模型`);
-                setShowModelList(true);
-            } else { setStatusMsg('格式不兼容'); }
-        } catch (error: any) {
-            setStatusMsg('连接失败');
-        } finally {
-            setIsLoadingModels(false);
-        }
-    };
+    const { apiConfig, updateApiConfig } = useOS();
 
     return (
         <div className="fixed inset-0 z-[9998] flex items-center justify-center p-5 animate-fade-in">
@@ -284,36 +246,19 @@ const WhiteDayApiSetup: React.FC<{ onDone: () => void; onBack: () => void }> = (
                     <p className="text-[11px] text-slate-400 mt-1">配置完成后即可查看白色情人节特别活动</p>
                 </div>
 
-                <div className="px-6 py-4 space-y-4 overflow-y-auto no-scrollbar flex-1">
-                    <div>
-                        <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1.5 block pl-1">URL</label>
-                        <input type="text" value={localUrl} onChange={(e) => setLocalUrl(e.target.value)} placeholder="https://..." className="w-full bg-white/50 border border-slate-200/60 rounded-xl px-4 py-2.5 text-sm font-mono focus:bg-white transition-all" />
+                <div className="px-6 py-4 overflow-y-auto no-scrollbar flex-1">
+                    <div className="bg-white rounded-2xl p-4 text-slate-800 shadow-sm">
+                        <ApiSlotEditor
+                            slotName="节日活动"
+                            allowFollow={false}
+                            value={pickDialogueApi(apiConfig)}
+                            onCommit={(next) => {
+                                if (next) updateApiConfig(next);
+                            }}
+                            helperText="此处直接修改全局主对话 API，自动保存生效。"
+                            meta={{ appId: 'event', appName: '节日活动' }}
+                        />
                     </div>
-                    <div>
-                        <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mb-1.5 block pl-1">Key</label>
-                        <input type="password" value={localKey} onChange={(e) => setLocalKey(e.target.value)} placeholder="sk-..." className="w-full bg-white/50 border border-slate-200/60 rounded-xl px-4 py-2.5 text-sm font-mono focus:bg-white transition-all" />
-                    </div>
-                    <div>
-                        <div className="flex justify-between items-center mb-1.5 pl-1">
-                            <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Model</label>
-                            <button onClick={fetchModels} disabled={isLoadingModels} className="text-[10px] text-primary font-bold">{isLoadingModels ? 'Fetching...' : '刷新模型列表'}</button>
-                        </div>
-                        <input type="text" value={localModel} onChange={(e) => setLocalModel(e.target.value)} placeholder="gpt-4o-mini" className="w-full bg-white/50 border border-slate-200/60 rounded-xl px-4 py-2.5 text-sm font-mono focus:bg-white transition-all" />
-
-                        {showModelList && availableModels.length > 0 && (
-                            <div className="mt-2 max-h-32 overflow-y-auto no-scrollbar bg-slate-50 rounded-xl border border-slate-200/60 p-1">
-                                {availableModels.map(m => (
-                                    <button key={m} onClick={() => { setLocalModel(m); setShowModelList(false); }} className={`w-full text-left px-3 py-2 rounded-lg text-xs font-mono ${m === localModel ? 'bg-primary/10 text-primary font-bold' : 'text-slate-600 hover:bg-slate-100'}`}>
-                                        {m}
-                                    </button>
-                                ))}
-                            </div>
-                        )}
-                    </div>
-
-                    <button onClick={handleSave} className="w-full py-3 rounded-2xl font-bold text-white shadow-lg shadow-primary/20 bg-primary active:scale-95 transition-all">
-                        {statusMsg || '保存配置'}
-                    </button>
                 </div>
 
                 <div className="px-6 pb-6 pt-2 flex gap-3 shrink-0">
@@ -483,6 +428,7 @@ interface WhiteDaySessionProps {
 
 export const WhiteDaySession: React.FC<WhiteDaySessionProps> = ({ charId, onClose }) => {
     const { characters, activeCharacterId, apiConfig, userProfile, addToast, virtualTime, updateCharacter } = useOS();
+    const { requestConfirm, confirmDialog } = useConfirmDialog({ portal: true, zIndex: 10010 });
 
     const [selectedCharId, setSelectedCharId] = useState<string>(charId || activeCharacterId || '');
 
@@ -548,6 +494,33 @@ export const WhiteDaySession: React.FC<WhiteDaySessionProps> = ({ charId, onClos
 
     const handleSaveSpriteConfig = () => {
         if (char) updateCharacter(char.id, { spriteConfig: { scale: localSpriteScale, x: localSpriteX, y: localSpriteY } });
+    };
+
+    const confirmRestartQuiz = async () => {
+        const ok = await requestConfirm({
+            title: '重新答题并换一套题目？',
+            message: '将清除当前的答题、评价与已保存的白色情人节明信片记录，并重新出题。',
+            confirmText: '确认重答',
+            variant: 'danger',
+        });
+        if (!ok) return;
+        setUserAnswers([]);
+        setQuizData(null);
+        setReviewData(null);
+        setReviewLineIndex(0);
+        setCustomImage(null);
+        setCommentLines([]);
+        setExportedBase64('');
+        setErrorMsg('');
+        // 清除角色已有记录（重新开始）
+        if (char) {
+            const prev = char.specialMomentRecords || {};
+            const updated = { ...prev };
+            delete updated[WHITEDAY_RECORD_KEY];
+            updateCharacter(char.id, { specialMomentRecords: updated });
+        }
+        try { localStorage.removeItem(WHITEDAY_COMPLETED_KEY); } catch { /* */ }
+        setPhase('loading_quiz');
     };
 
     // 展开所有评阅行（reviews + final + chocolate）
@@ -641,6 +614,7 @@ export const WhiteDaySession: React.FC<WhiteDaySessionProps> = ({ charId, onClos
     // API 调用 1：生成题目
     // ============================================================
     const generateQuiz = async (cId: string) => {
+
         const c = characters.find(ch => ch.id === cId);
         if (!c || !apiConfig) {
             setErrorMsg('找不到角色或 API 未配置');
@@ -721,12 +695,19 @@ export const WhiteDaySession: React.FC<WhiteDaySessionProps> = ({ charId, onClos
                 headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiConfig.apiKey}` },
                 body: JSON.stringify({
                     model: apiConfig.model,
-                    messages: ContextBuilder.buildCharacterRequest(characterContextInput, [
+                    messages: (await ContextBuilder.buildCharacterRequest({ ...characterContextInput, scene: 'apps.whiteDay' }, [
                         { role: 'user', content: `[最近记录]:\n${recentMsgs}\n\n---\n\n${prompt}` },
-                    ]),
+                    ])),
                     temperature: 0.85,
                 }),
-            });
+                __sullyMeta: {
+                    appId: 'special-moments',
+                    appName: '白色情人节',
+                    charId: c.id,
+                    charName: c.name,
+                    purpose: '默契问答出题',
+                },
+            } as RequestInit);
 
             if (!response.ok) throw new Error(`API 错误: ${response.status}`);
             const data = await safeResponseJson(response);
@@ -788,6 +769,7 @@ export const WhiteDaySession: React.FC<WhiteDaySessionProps> = ({ charId, onClos
     // API 调用 2：评阅答卷
     // ============================================================
     const generateReview = async () => {
+
         if (!char || !quizData || !apiConfig) return;
         setPhase('loading_review');
         try {
@@ -849,12 +831,19 @@ ${answerSummary}
                 headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiConfig.apiKey}` },
                 body: JSON.stringify({
                     model: apiConfig.model,
-                    messages: ContextBuilder.buildCharacterRequest(characterContextInput, [
+                    messages: (await ContextBuilder.buildCharacterRequest({ ...characterContextInput, scene: 'apps.whiteDay' }, [
                         { role: 'user', content: prompt },
-                    ]),
+                    ])),
                     temperature: 0.82,
                 }),
-            });
+                __sullyMeta: {
+                    appId: 'special-moments',
+                    appName: '白色情人节',
+                    charId: char.id,
+                    charName: char.name,
+                    purpose: '默契答卷批改',
+                },
+            } as RequestInit);
 
             if (!response.ok) throw new Error(`API 错误: ${response.status}`);
             const data = await safeResponseJson(response);
@@ -901,10 +890,11 @@ ${answerSummary}
     // API 调用 3：角色评价巧克力（vision，可选）
     // ============================================================
     const generateComment = async () => {
+
         if (!char || !apiConfig || !canvasRef.current) return;
         try {
             // 截图必须在 setPhase 之前完成，否则元素会被卸载导致 html2canvas 报错
-            const mod = await import('https://esm.sh/html2canvas@1.4.1');
+            const mod = await import('html2canvas');
             const html2canvas = mod.default;
             const canvas = await html2canvas(canvasRef.current, {
                 backgroundColor: null,
@@ -930,12 +920,19 @@ ${answerSummary}
 
             const endpoint = `${apiConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`;
             const headers = { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiConfig.apiKey}` };
+            const commentMeta = {
+                appId: 'special-moments',
+                appName: '白色情人节',
+                charId: char.id,
+                charName: char.name,
+                purpose: '手作巧克力点评',
+            };
             let response = await fetch(endpoint, {
                 method: 'POST',
                 headers,
                 body: JSON.stringify({
                     model: apiConfig.model,
-                    messages: ContextBuilder.buildCharacterRequest(characterContextInput, [
+                    messages: (await ContextBuilder.buildCharacterRequest({ ...characterContextInput, scene: 'apps.whiteDay' }, [
                         {
                             role: 'user',
                             content: [
@@ -943,10 +940,11 @@ ${answerSummary}
                                 { type: 'image_url', image_url: { url: imageBase64 } },
                             ],
                         },
-                    ]),
+                    ])),
                     temperature: 0.88,
                 }),
-            });
+                __sullyMeta: commentMeta,
+            } as RequestInit);
 
             // 模型不支持视觉时降级为纯文字评价
             if (!response.ok && (response.status === 400 || response.status === 422)) {
@@ -956,12 +954,13 @@ ${answerSummary}
                     headers,
                     body: JSON.stringify({
                         model: apiConfig.model,
-                        messages: ContextBuilder.buildCharacterRequest(characterContextInput, [
+                        messages: (await ContextBuilder.buildCharacterRequest({ ...characterContextInput, scene: 'apps.whiteDay' }, [
                             { role: 'user', content: fallbackPrompt },
-                        ]),
+                        ])),
                         temperature: 0.88,
                     }),
-                });
+                    __sullyMeta: commentMeta,
+                } as RequestInit);
             }
 
             if (!response.ok) throw new Error(`API 错误: ${response.status}`);
@@ -1119,7 +1118,7 @@ ${answerSummary}
                 const img = new Image();
                 img.crossOrigin = 'anonymous';
                 img.onload = () => resolve(img);
-                img.onerror = reject;
+                img.onerror = () => reject(new Error('明信片图层加载失败'));
                 img.src = resolved;
             });
         };
@@ -1323,7 +1322,14 @@ ${answerSummary}
                             }],
                             temperature: 0.7,
                         }),
-                    });
+                        __sullyMeta: {
+                            appId: 'special-moments',
+                            appName: '白色情人节',
+                            charId: char.id,
+                            charName: char.name,
+                            purpose: '巧克力摆件生成',
+                        },
+                    } as RequestInit);
                     if (resp.ok) {
                         const data = await resp.json();
                         const text = data.choices?.[0]?.message?.content?.trim() || '';
@@ -1403,9 +1409,9 @@ ${answerSummary}
     if (phase === 'select') {
         return (
             <div className="fixed inset-0 z-[9997] bg-gradient-to-b from-amber-50 via-white to-orange-50 flex flex-col animate-fade-in">
-                {/* 顶栏 in-flow 自吃 safe-top（外壳不加 padding，避免渐变背景被挤出色块） */}
+                {/* 顶栏 in-flow 自吃 chrome-top（外壳不加 padding，避免渐变背景被挤出色块） */}
                 <div className="h-16 flex items-center justify-between px-4 border-b border-amber-100 bg-white/80 backdrop-blur-sm shrink-0"
-                    style={{ paddingTop: 'var(--safe-top)', boxSizing: 'content-box' }}>
+                    style={{ paddingTop: 'var(--chrome-top)', boxSizing: 'content-box' }}>
                     <button onClick={onClose} className="p-2 -ml-2 rounded-full hover:bg-amber-50">
                         <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-6 h-6 text-slate-600">
                             <path strokeLinecap="round" strokeLinejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5" />
@@ -1460,7 +1466,7 @@ ${answerSummary}
         return (
             <div className="fixed inset-0 z-[9997] bg-gradient-to-b from-amber-50 via-white to-orange-50 flex flex-col animate-fade-in">
                 <div className="h-16 flex items-center justify-between px-4 border-b border-amber-100 bg-white/80 backdrop-blur-sm shrink-0"
-                    style={{ paddingTop: 'var(--safe-top)', boxSizing: 'content-box' }}>
+                    style={{ paddingTop: 'var(--chrome-top)', boxSizing: 'content-box' }}>
                     <button onClick={onClose} className="p-2 -ml-2 rounded-full hover:bg-amber-50">
                         <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-6 h-6 text-slate-600">
                             <path strokeLinecap="round" strokeLinejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5" />
@@ -1603,7 +1609,7 @@ ${answerSummary}
             <div className="fixed inset-0 z-[9997] bg-gradient-to-b from-rose-50 via-white to-pink-50 flex flex-col animate-fade-in">
                 {/* Header */}
                 <div className="h-14 flex items-center justify-between px-4 border-b border-rose-100 bg-white/80 backdrop-blur-sm shrink-0"
-                    style={{ paddingTop: 'var(--safe-top)', boxSizing: 'content-box' }}>
+                    style={{ paddingTop: 'var(--chrome-top)', boxSizing: 'content-box' }}>
                     <button onClick={onClose} className="p-2 -ml-2">
                         <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-6 h-6 text-slate-500">
                             <path strokeLinecap="round" strokeLinejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5" />
@@ -1835,7 +1841,7 @@ ${answerSummary}
         return (
             <div className="fixed inset-0 z-[9997] bg-gradient-to-b from-amber-50 via-white to-orange-50 flex flex-col animate-fade-in">
                 <div className="h-14 flex items-center justify-between px-4 border-b border-amber-100 bg-white/80 backdrop-blur-sm shrink-0"
-                    style={{ paddingTop: 'var(--safe-top)', boxSizing: 'content-box' }}>
+                    style={{ paddingTop: 'var(--chrome-top)', boxSizing: 'content-box' }}>
                     <button onClick={() => setPhase('decorate')} className="p-2 -ml-2">
                         <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-6 h-6 text-slate-500">
                             <path strokeLinecap="round" strokeLinejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5" />
@@ -1921,25 +1927,7 @@ ${answerSummary}
                                     : '请先下载以生成文件'}
                         </button>
                         <button
-                            onClick={() => {
-                                setUserAnswers([]);
-                                setQuizData(null);
-                                setReviewData(null);
-                                setReviewLineIndex(0);
-                                setCustomImage(null);
-                                setCommentLines([]);
-                                setExportedBase64('');
-                                setErrorMsg('');
-                                // 清除角色已有记录（重新开始）
-                                if (char) {
-                                    const prev = char.specialMomentRecords || {};
-                                    const updated = { ...prev };
-                                    delete updated[WHITEDAY_RECORD_KEY];
-                                    updateCharacter(char.id, { specialMomentRecords: updated });
-                                }
-                                try { localStorage.removeItem(WHITEDAY_COMPLETED_KEY); } catch { /* */ }
-                                setPhase('loading_quiz');
-                            }}
+                            onClick={() => void confirmRestartQuiz()}
                             className="w-full py-2.5 rounded-2xl text-amber-500 text-xs border border-amber-200 bg-white active:bg-amber-50"
                         >
                             重新答题（换一套题目）
@@ -1952,6 +1940,7 @@ ${answerSummary}
                         </button>
                     </div>
                 </div>
+                {confirmDialog}
             </div>
         );
     }
@@ -1986,7 +1975,7 @@ ${answerSummary}
         return (
             <div className="fixed inset-0 z-[9997] bg-gradient-to-b from-amber-50 via-white to-orange-50 flex flex-col animate-fade-in">
                 <div className="h-14 flex items-center justify-between px-4 border-b border-amber-100 bg-white/80 backdrop-blur-sm shrink-0"
-                    style={{ paddingTop: 'var(--safe-top)', boxSizing: 'content-box' }}>
+                    style={{ paddingTop: 'var(--chrome-top)', boxSizing: 'content-box' }}>
                     <button onClick={onClose} className="p-2 -ml-2">
                         <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-6 h-6 text-slate-500">
                             <path strokeLinecap="round" strokeLinejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5" />
@@ -2062,7 +2051,14 @@ ${answerSummary}
                     {/* 重新装饰 / 重新开始 */}
                     <div className="w-full max-w-[320px] mx-auto mt-2 flex flex-col gap-2">
                         <button
-                            onClick={() => {
+                            onClick={async () => {
+                                const ok = await requestConfirm({
+                                    title: '重新装饰图片？',
+                                    message: '将清除已保存的明信片成品图并回到装饰界面，答题与评价记录会保留。',
+                                    confirmText: '确认重做',
+                                    variant: 'warning',
+                                });
+                                if (!ok) return;
                                 // 把已存的 quiz/review 数据加载回 state，直接跳到装饰阶段
                                 if (savedQuizData) setQuizData(savedQuizData);
                                 if (savedReviewData) setReviewData(savedReviewData);
@@ -2091,30 +2087,14 @@ ${answerSummary}
                             重新装饰图片
                         </button>
                         <button
-                            onClick={() => {
-                                setUserAnswers([]);
-                                setQuizData(null);
-                                setReviewData(null);
-                                setReviewLineIndex(0);
-                                setCustomImage(null);
-                                setCommentLines([]);
-                                setExportedBase64('');
-                                setErrorMsg('');
-                                if (char) {
-                                    const prev = char.specialMomentRecords || {};
-                                    const updated = { ...prev };
-                                    delete updated[WHITEDAY_RECORD_KEY];
-                                    updateCharacter(char.id, { specialMomentRecords: updated });
-                                }
-                                try { localStorage.removeItem(WHITEDAY_COMPLETED_KEY); } catch { /* */ }
-                                setPhase('loading_quiz');
-                            }}
+                            onClick={() => void confirmRestartQuiz()}
                             className="w-full py-2.5 rounded-2xl text-amber-500 text-xs border border-amber-200 bg-white active:bg-amber-50"
                         >
                             重新答题（换一套题目）
                         </button>
                     </div>
                 </div>
+                {confirmDialog}
             </div>
         );
     }

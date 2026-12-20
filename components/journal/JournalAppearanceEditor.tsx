@@ -1,3 +1,5 @@
+import {requestBeautyLibrary} from '../../utils/beautyNavigation';
+import {AppID} from '../../types';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { FileOrImageImport } from '../share/FileOrImageImport';
@@ -26,6 +28,8 @@ import { runCssRenderabilityCheck, validateScopedCss } from '../../utils/scopedC
 import { shareOrDownloadFile } from '../../utils/shareExport';
 import { readShareText } from '../../utils/pngShare';
 import { JournalThemeThumbnail } from './JournalThemeArtwork';
+import BeautyConfirmDialog from '../share/BeautyConfirmDialog';
+import OverflowRow from '../os/OverflowRow';
 
 const CSS_SNIPPETS = [
     {
@@ -108,11 +112,12 @@ const JournalAppearanceButton: React.FC<JournalAppearanceButtonProps> = ({
     onStartPreview,
     onCancelPreview,
 }) => {
-    const { theme, updateTheme, addToast } = useOS();
+    const { theme, updateTheme, addToast,openApp } = useOS();
     const [open, setOpen] = useState(false);
     const [copied, setCopied] = useState(false);
     const appearanceButtonRef = useRef<HTMLButtonElement>(null);
     const [savedStyleBlocksButton, setSavedStyleBlocksButton] = useState(false);
+    const [confirmReset, setConfirmReset] = useState(false);
     const [draft, setDraft] = useState<JournalAppearance>(() =>
         normalizeAppearance(theme.journalAppearance)
     );
@@ -331,7 +336,7 @@ const JournalAppearanceButton: React.FC<JournalAppearanceButtonProps> = ({
                 <div className="sticky top-0 z-10 flex items-center justify-between gap-3 border-b border-stone-200/80 bg-[#fbfaf8]/95 px-5 py-4 backdrop-blur">
                     <div>
                         <div className="text-[10px] font-bold uppercase tracking-[.22em] text-amber-600/70">Exchange diary skin</div>
-                        <h2 className="mt-0.5 text-base font-black">交换日记美化</h2>
+                        <h2 className="mt-0.5 text-base font-black">交换日记美化</h2><button className="text-xs text-violet-600 mt-2" onClick={()=>{setOpen(false);requestBeautyLibrary('journal');openApp(AppID.Appearance);}}>到外观 App 收藏与分享 ›</button>
                     </div>
                     <button
                         onClick={closePanel}
@@ -408,7 +413,7 @@ const JournalAppearanceButton: React.FC<JournalAppearanceButtonProps> = ({
                             导出会把内置主题展开成完整 CSS；导入后自动切到“原本琥珀”，只运行文件里的样式。导入仅替换当前预览，点击“保存样式”后才正式生效。
                         </p>
 
-                        <div className="mb-3 flex gap-2 overflow-x-auto no-scrollbar">
+                        <OverflowRow wrapperClassName="mb-3" className="flex gap-2 overflow-x-auto no-scrollbar">
                             {CSS_SNIPPETS.map(snippet => (
                                 <button
                                     key={snippet.name}
@@ -424,7 +429,7 @@ const JournalAppearanceButton: React.FC<JournalAppearanceButtonProps> = ({
                             >
                                 清空 CSS
                             </button>
-                        </div>
+                        </OverflowRow>
 
                         <textarea
                             value={draft.customCss || ''}
@@ -456,7 +461,7 @@ const JournalAppearanceButton: React.FC<JournalAppearanceButtonProps> = ({
 
                 <div className="sticky bottom-0 grid grid-cols-[auto_1fr_1fr] gap-2 border-t border-stone-200/80 bg-[#fbfaf8]/95 px-5 pb-1 pt-3 backdrop-blur">
                     <button
-                        onClick={reset}
+                        onClick={() => setConfirmReset(true)}
                         className="flex h-12 items-center gap-1.5 rounded-2xl bg-stone-100 px-3 text-[11px] font-bold text-stone-500"
                     >
                         <ArrowCounterClockwise size={15} />
@@ -596,6 +601,17 @@ const JournalAppearanceButton: React.FC<JournalAppearanceButtonProps> = ({
             {panel}
             {previewRescue}
             {savedStyleRescue}
+            {confirmReset && (
+                <BeautyConfirmDialog
+                    title="恢复交换日记原版样式？"
+                    confirm="恢复默认"
+                    danger
+                    onClose={() => setConfirmReset(false)}
+                    onConfirm={reset}
+                >
+                    <p>将恢复为默认主题并清除自定义 CSS，当前未保存的样式修改也会丢弃。</p>
+                </BeautyConfirmDialog>
+            )}
         </>
     );
 };

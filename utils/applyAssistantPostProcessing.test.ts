@@ -49,6 +49,20 @@ const quotedUserMsg = {
     timestamp: Date.now() - 1000,
 };
 
+it('关闭自主月度查阅后，即使模型输出 RECALL 也不发起第二次 API，正文仍正常落库', async () => {
+    const charId = `monthly-recall-off-${Date.now()}`;
+    const ctx = makeCtx(charId, []);
+    ctx.char.monthlyRecallEnabled = false;
+    ctx.char.memories = [{ id: 'detail', date: '2026-06-15', summary: '详细经历', mood: 'happy' }];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('不应调用 API'));
+    try {
+        await applyAssistantPostProcessing('这件事我记得。[[RECALL: 2026-06]]', ctx);
+        expect(fetchSpy).not.toHaveBeenCalled();
+        const messages = await DB.getRecentMessagesByCharId(charId, 20);
+        expect(messages.filter(m => m.role === 'assistant').map(m => m.content)).toEqual(['这件事我记得。']);
+    } finally { fetchSpy.mockRestore(); }
+}, 20000);
+
 describe('renderAndPersist 引用解析', () => {
     it('[[QUOTE:]] 单独成行 (后跟 SEND_EMOJI + 正文) 时引用顺延到第一条文字气泡', async () => {
         const charId = `c-quote-${Date.now()}`;
@@ -579,6 +593,22 @@ describe('directive 重放: life_record / news_card', () => {
         expect(text).not.toContain('NEWS_CARD');
     }, 20000);
 
+    it('密封正文从完整回复和离线回执进入信匣，私聊只显示普通文本及信封', async () => {
+        for (const replay of [false,true]) {
+            const id = 'sealed-reply-' + replay;
+            const ctx = makeCtx(id, []);
+            ctx.skipSecondPassLLM = true;
+            const fields = '胶囊 | 冬日 | 2099-12-30 | 第一行\n另一行封存正文';
+            if (replay) ctx.directives = [{type:'contract',fields}];
+            await applyAssistantPostProcessing('收好啦。' + (replay ? '' : '\n[[ACTION:CONTRACT | '+fields+']]'),ctx);
+            const msgs = await DB.getRecentMessagesByCharId(id,50);
+            expect(msgs.filter(m=>m.type==='contract_card')).toHaveLength(1);
+            expect(JSON.stringify(msgs)).not.toContain('另一行封存正文');
+            expect(msgs.some(m=>m.content.includes('收好啦。'))).toBe(true);
+            expect((await DB.getAllTasks()).find(t=>t.supervisorId===id)?.capsuleNote).toContain('另一行封存正文');
+        }
+    });
+
     it('life_record directive → 落一张 life_card, 正文不留标签', async () => {
         const charId = `c-liferecord-${Date.now()}`;
         await DB.saveCharacter({
@@ -841,5 +871,83 @@ describe('double-bracket sticker history output', () => {
         expect(messages.map(m => [m.type, m.content])).toEqual([
             ['text','前一句'], ['emoji','https://example.com/happy.png'], ['text','后一句'],
         ]);
+    });
+});
+
+describe('心象与正文分离', () => {
+    it.each([true,false])('trailing unfinished thinking is stored only when enabled (%s)', async enabled => {
+        const charId = `c-thought-tail-${enabled}`;
+        const ctx = makeCtx(charId,[]);
+        ctx.instantRender = true;
+        ctx.char.showThinkingChain = enabled;
+        const raw='<think mode="summary">第一段</think >你好<thinking>后半段';
+        ctx.initialData={choices:[{message:{content:raw,reasoning:'原生摘要'}}]};
+        await applyAssistantPostProcessing(raw,ctx);
+        const messages=await DB.getRecentMessagesByCharId(charId,20);
+        expect(messages.map(m=>m.content)).toEqual(['你好']);
+        expect(messages[0].metadata?.thinkingChain).toBe(enabled ? '原生摘要\n\n第一段\n\n后半段' : undefined);
+    });
+
+    it('does not hide unmarked English analytical prose', async () => {
+        const charId='c-thought-unmarked';
+        const ctx=makeCtx(charId,[]);
+        ctx.instantRender=true;
+        const raw="The patient's recollection aligns with the timeline.";
+        await applyAssistantPostProcessing(raw,ctx);
+        const messages=await DB.getRecentMessagesByCharId(charId,20);
+        expect(messages.map(m=>m.content)).toEqual([raw]);
+    });
+});
+
+describe('停止上屏', () => {
+    it('第一条显示后停止，不落后续正文，也不生成错误提示', async () => {
+        const { createReplyRun, publishReplyDisplay, stopReplyRuns } = await import('./chatReplyCancellation');
+        const charId = 'postprocess-stop';
+        const run = createReplyRun(charId);
+        const ctx = makeCtx(charId, []);
+        ctx.instantRender = true;
+        ctx.replyRun = run;
+        ctx.hooks.setMessages = (messages) => {
+            publishReplyDisplay(charId, messages.map(m => m.id), []);
+            stopReplyRuns(charId);
+        };
+        await expect(applyAssistantPostProcessing('第一句\n第二句\n第三句', ctx)).rejects.toMatchObject({ name: 'AbortError' });
+        await run.settle();
+        expect((await DB.getRecentMessagesByCharId(charId, 20)).map(m => m.content)).toEqual(['第一句']);
+    });
+});
+
+describe('落库后刷新界面', () => {
+    it('调用方给了读法时每条气泡照它读，不再整读 200 条', async () => {
+        const charId = `postprocess-refresh-${Date.now()}`;
+        const ctx = makeCtx(charId, []);
+        ctx.instantRender = true;
+        const loadRefreshMessages = vi.fn(async () => DB.getRecentMessagesByCharId(charId, 5));
+        ctx.hooks.loadRefreshMessages = loadRefreshMessages;
+        const fullReads: number[] = [];
+        const original = DB.getRecentMessagesByCharId;
+        const spy = vi.spyOn(DB, 'getRecentMessagesByCharId').mockImplementation((id, limit, ...rest) => {
+            fullReads.push(limit);
+            return original(id, limit, ...rest);
+        });
+        try {
+            await applyAssistantPostProcessing('第一句\n第二句\n第三句', ctx);
+        } finally { spy.mockRestore(); }
+        expect(loadRefreshMessages.mock.calls.length).toBeGreaterThanOrEqual(3);
+        expect(fullReads).not.toContain(200);
+        // 交给界面的列表里有刚落库的气泡。
+        const lastShown = vi.mocked(ctx.hooks.setMessages).mock.calls.at(-1)![0];
+        expect(lastShown.map(m => m.content)).toEqual(['第一句', '第二句', '第三句']);
+    });
+
+    it('没给读法时照旧整读', async () => {
+        const charId = `postprocess-refresh-default-${Date.now()}`;
+        const ctx = makeCtx(charId, []);
+        ctx.instantRender = true;
+        const spy = vi.spyOn(DB, 'getRecentMessagesByCharId');
+        try {
+            await applyAssistantPostProcessing('只有一句', ctx);
+            expect(spy.mock.calls.some(call => call[1] === 200)).toBe(true);
+        } finally { spy.mockRestore(); }
     });
 });

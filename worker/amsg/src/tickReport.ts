@@ -21,6 +21,7 @@ import {
 } from '@rei-standard/amsg-server/cloudflare';
 import {
   classifyOverdueTasks,
+  CLOUD_CLEANUP_STAGE,
   judgeOverdueTasks,
   TICK_FAILURE_SERIES_GAP_MS,
   type AmsgTaskErrorRecord,
@@ -30,7 +31,7 @@ import {
   type AmsgTickReportTask,
   type TickTaskFacts,
 } from '../../../utils/amsgTickReport';
-import { readTaskKind } from '../../../utils/amsgTaskKinds';
+import { isInstantChatTask, readTaskKind } from '../../../utils/amsgTaskKinds';
 
 export type TickReportDb = {
   prepare(sql: string): {
@@ -116,6 +117,7 @@ interface TaskIdentity {
   contactName: string | null;
   kind: string | null;
   serializeKey: string | null;
+  instantChat: boolean;
 }
 
 /**
@@ -125,7 +127,7 @@ interface TaskIdentity {
 const createIdentityReader = (masterKey: string | undefined, serializeKeyOf: SerializeKeyOf) => {
   const userKeys = new Map<string, Promise<string>>();
   return async (row: TaskRow): Promise<TaskIdentity> => {
-    const unknown: TaskIdentity = { charId: null, contactName: null, kind: null, serializeKey: null };
+    const unknown: TaskIdentity = { charId: null, contactName: null, kind: null, serializeKey: null, instantChat: false };
     if (!masterKey || !row.user_id || !row.encrypted_payload) return unknown;
     try {
       let userKey = userKeys.get(row.user_id);
@@ -143,6 +145,7 @@ const createIdentityReader = (masterKey: string | undefined, serializeKeyOf: Ser
         contactName: typeof payload.contactName === 'string' && payload.contactName ? payload.contactName : null,
         kind: readTaskKind(metadata),
         serializeKey: serializeKeyOf({ metadata }),
+        instantChat: isInstantChatTask(metadata),
       };
     } catch {
       return unknown;
@@ -237,7 +240,10 @@ export const readOverdueTasks = async (
  * 最近 24 小时彻底没发出去的：一次性任务标成了失败，或者循环任务跳过了这一次
  * （行还是 pending，排期已经推到以后，失败记录留在行上）。
  *
- * 即时对话的不列：它失败时聊天界面自己会说，放在这里是重复的噪音。
+ * 即时对话的不列：它失败时聊天界面自己会说，放在这里是重复的噪音。即时对话和后台任务的
+ * message_type 都是 'instant'，只有解开内容才分得出来，所以 SQL 不按类型筛、多取几行，
+ * 解开后剔掉即时对话。
+ * shortcut: 24 小时里即时对话失败多到占满多取的那几行时，别的失败会被挤掉；真遇到再改成分开查。
  */
 export const readRecentFailures = async (
   db: TickReportDb,
@@ -251,12 +257,11 @@ export const readRecentFailures = async (
          FROM scheduled_messages
         WHERE last_error IS NOT NULL
           AND updated_at >= ?
-          AND message_type != 'instant'
           AND (status = 'failed' OR (status = 'pending' AND next_send_at > ?))
         ORDER BY updated_at DESC
         LIMIT ?`,
     )
-    .bind(new Date(sinceMs).toISOString(), new Date(nowMs).toISOString(), MAX_RECENT_FAILURES)
+    .bind(new Date(sinceMs).toISOString(), new Date(nowMs).toISOString(), MAX_RECENT_FAILURES * 3)
     .all<TaskRow>()).results || [];
 
   const readIdentity = createIdentityReader(options.masterKey, options.serializeKeyOf);
@@ -266,6 +271,7 @@ export const readRecentFailures = async (
     // updated_at 会被后来的开跑刷新，真正「什么时候失败的」看记录自己的时刻。
     if (!row.uuid || !error || atMs === null || atMs < sinceMs) return null;
     const identity = await readIdentity(row);
+    if (identity.instantChat) return null;
     return {
       uuid: row.uuid,
       charId: identity.charId,
@@ -276,17 +282,47 @@ export const readRecentFailures = async (
       error,
     };
   }));
-  return failures.filter((item): item is AmsgTickReportFailure => item !== null);
+  return failures.filter((item): item is AmsgTickReportFailure => item !== null).slice(0, MAX_RECENT_FAILURES);
 };
 
 // ─── 整轮报错 ───
 
 /** worker 自己的诊断表：一行一个键，值是 JSON。跟上游的表分开，上游的 schema 自查不管它。 */
-const DIAGNOSTICS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS worker_diagnostics (
+export const DIAGNOSTICS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS worker_diagnostics (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL,
   updated_at INTEGER NOT NULL
 )`;
+
+/**
+ * 读诊断表里的一个键。表还没建、行不在、读不了都当没有——这张表上的每一样都是
+ * 「有就显示、没有就算了」的东西，读不到不该拖累任何主流程。
+ */
+export const readDiagnosticValue = async (db: TickReportDb | undefined, key: string): Promise<string | null> => {
+  if (typeof db?.prepare !== 'function') return null;
+  try {
+    const row = await db
+      .prepare('SELECT value FROM worker_diagnostics WHERE key = ?')
+      .bind(key)
+      .first<{ value: string }>();
+    return typeof row?.value === 'string' ? row.value : null;
+  } catch {
+    return null;
+  }
+};
+
+/** 写（或盖掉）诊断表里的一个键。表不在就顺手建。抛错交给调用方决定要不要认。 */
+export const writeDiagnosticValue = async (db: TickReportDb, key: string, value: string, nowMs = Date.now()): Promise<void> => {
+  await db.prepare(DIAGNOSTICS_TABLE_SQL).run();
+  await db
+    .prepare(
+      `INSERT INTO worker_diagnostics (key, value, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    )
+    .bind(key, value, nowMs)
+    .run();
+};
+
 const TICK_FAILURE_KEY = 'tick_failure';
 
 /**
@@ -303,31 +339,43 @@ const TASK_WRITE_FAILURE_STATUSES = new Set([
 
 type StoredTickFailure = Omit<AmsgTickFailureRecord, 'ongoing'>;
 
-/** 从上游 scheduled() 的返回值里认出这一跳要记的那个错。没出错返回 null。 */
-export const pickTickFailure = (outcome: unknown): Pick<StoredTickFailure, 'stage' | 'name' | 'message' | 'code'> | null => {
+type TickFailureFields = Pick<StoredTickFailure, 'stage' | 'name' | 'message' | 'code'>;
+type UpstreamCause = { stage?: unknown; name?: unknown; message?: unknown; code?: unknown };
+
+const failureFromCause = (cause: UpstreamCause | undefined, fallbackStage: string): TickFailureFields => ({
+  stage: typeof cause?.stage === 'string' && cause.stage ? cause.stage : fallbackStage,
+  name: typeof cause?.name === 'string' && cause.name ? cause.name : 'Error',
+  message: typeof cause?.message === 'string' ? cause.message : '',
+  code: typeof cause?.code === 'string' && cause.code ? cause.code : null,
+});
+
+/**
+ * 从上游 scheduled() 的返回值里认出这一跳要记的那个错。没出错返回 null。
+ *
+ * 一跳里可能同时有两个错：投递消息那一段的，和清理云端数据那一段的（`cloudCleanupCause`，
+ * 它不拦投递）。只记一个，投递的优先——那个才是「消息为什么没来」。
+ */
+export const pickTickFailure = (outcome: unknown): TickFailureFields | null => {
   const value = outcome as {
     ok?: unknown;
-    cause?: { stage?: unknown; name?: unknown; message?: unknown; code?: unknown };
+    cause?: UpstreamCause;
+    cloudCleanupCause?: UpstreamCause;
     summary?: { details?: { failedTasks?: unknown } };
   } | null;
   if (!value || typeof value !== 'object') return null;
 
-  if (value.ok === false) {
-    const cause = value.cause;
-    return {
-      stage: typeof cause?.stage === 'string' && cause.stage ? cause.stage : 'tick',
-      name: typeof cause?.name === 'string' && cause.name ? cause.name : 'Error',
-      message: typeof cause?.message === 'string' ? cause.message : '',
-      code: typeof cause?.code === 'string' && cause.code ? cause.code : null,
-    };
-  }
+  if (value.ok === false) return failureFromCause(value.cause, 'tick');
+
+  const cleanupFailure = value.cloudCleanupCause && typeof value.cloudCleanupCause === 'object'
+    ? failureFromCause(value.cloudCleanupCause, CLOUD_CLEANUP_STAGE)
+    : null;
 
   const failedTasks = value.summary?.details?.failedTasks;
-  if (!Array.isArray(failedTasks)) return null;
+  if (!Array.isArray(failedTasks)) return cleanupFailure;
   const hit = failedTasks.find((entry) => TASK_WRITE_FAILURE_STATUSES.has(entry?.status)) as
     | { status: string; reason?: unknown; updateError?: unknown }
     | undefined;
-  if (!hit) return null;
+  if (!hit) return cleanupFailure;
 
   const reason = typeof hit.reason === 'string' ? hit.reason : '';
   const updateError = typeof hit.updateError === 'string' ? hit.updateError : '';
@@ -351,12 +399,7 @@ export const recordTickOutcome = async (db: TickReportDb | undefined, outcome: u
   const failure = pickTickFailure(outcome);
   if (!failure || typeof db?.prepare !== 'function') return;
   try {
-    await db.prepare(DIAGNOSTICS_TABLE_SQL).run();
-    const existing = await db
-      .prepare('SELECT value FROM worker_diagnostics WHERE key = ?')
-      .bind(TICK_FAILURE_KEY)
-      .first<{ value: string }>();
-    const previous = parseStoredTickFailure(existing?.value);
+    const previous = parseStoredTickFailure(await readDiagnosticValue(db, TICK_FAILURE_KEY));
     const sameSeries = previous
       && previous.stage === failure.stage
       && previous.name === failure.name
@@ -368,13 +411,7 @@ export const recordTickOutcome = async (db: TickReportDb | undefined, outcome: u
       lastAt: nowIso,
       count: sameSeries ? previous.count + 1 : 1,
     };
-    await db
-      .prepare(
-        `INSERT INTO worker_diagnostics (key, value, updated_at) VALUES (?, ?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-      )
-      .bind(TICK_FAILURE_KEY, JSON.stringify(record), nowMs)
-      .run();
+    await writeDiagnosticValue(db, TICK_FAILURE_KEY, JSON.stringify(record), nowMs);
   } catch (error) {
     console.warn('[amsg:tick-report] 这一跳的报错没记进库', error);
   }
@@ -403,17 +440,9 @@ const parseStoredTickFailure = (raw: string | null | undefined): StoredTickFailu
 
 /** 读最近一次整轮报错。表还没建（从没出过错）或读不了都当没有。 */
 export const readTickFailure = async (db: TickReportDb, nowMs = Date.now()): Promise<AmsgTickFailureRecord | null> => {
-  try {
-    const row = await db
-      .prepare('SELECT value FROM worker_diagnostics WHERE key = ?')
-      .bind(TICK_FAILURE_KEY)
-      .first<{ value: string }>();
-    const record = parseStoredTickFailure(row?.value);
-    if (!record) return null;
-    return { ...record, ongoing: nowMs - Date.parse(record.lastAt) <= TICK_FAILURE_SERIES_GAP_MS };
-  } catch {
-    return null;
-  }
+  const record = parseStoredTickFailure(await readDiagnosticValue(db, TICK_FAILURE_KEY));
+  if (!record) return null;
+  return { ...record, ongoing: nowMs - Date.parse(record.lastAt) <= TICK_FAILURE_SERIES_GAP_MS };
 };
 
 /** GET /tick-report 的完整回执。 */

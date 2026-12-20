@@ -1,10 +1,20 @@
+import { withReplyCancellation, type ReplyRun } from './chatReplyCancellation';
 
 import { DB } from './db';
+import { BUILTIN_SULLY_ID } from './sullyIdentity';
+import { SULLY_HELP_COMMAND, SULLY_HELP_PREVIEW } from './sullyHelpCommand';
 import { LocalNotifications } from '@capacitor/local-notifications';
-import { CharacterProfile, CharPlaylistSong } from '../types';
+import { IS_IOS_PACKAGE } from './iosPackage';
+import { CharacterProfile, CharPlaylistSong, type Task } from '../types';
 import { sanitizeForBubble } from './sanitize';
 import { extractTransferCommands } from './transferFormat';
 import { executeLifeDirectives } from './lifeRecords';
+import { contractTimestamp, deviceContractMinute, deviceContractTimeZone } from './contractAppointments';
+import { getLocalDateKey, parseLocalDateKey } from './localDate';
+import { extractContractDirectives } from './contractDirective';
+import { trackDiaryEvent } from './analytics';
+import { notifyTimeContractChanged } from './timeContract';
+import { createLocalId } from './localId';
 import { wallClockToTimestamp } from './timezone';
 import { CollaborationStore } from '../features/collaboration/store';
 import {
@@ -44,13 +54,17 @@ export interface MusicActionHooks {
     /**
      * 把 song 加到 char 的歌单。
      * 返回 { playlistTitle, created } —— created=true 表示这次是新建了歌单。
+     * 返回 { refused: 'local-file' } —— 用户本地导入的音频，角色歌单不收（docs/local-music.md）。
+     * 返回 null —— 没加成。
      */
     addSongToCharPlaylist: (
         charId: string,
         song: CharPlaylistSong,
         target?: AddSongTarget,
-    ) => Promise<{ playlistTitle: string; created: boolean } | null>;
+    ) => Promise<CharPlaylistAddResult | null>;
 }
+
+export type CharPlaylistAddResult = { playlistTitle: string; created: boolean } | { refused: 'local-file' };
 
 /**
  * 主动消息 2.0 冻在 music_action directive 里的那首歌（见 worker/amsg 的 attachSceneSong）。
@@ -161,15 +175,69 @@ export const ChatParser = {
          * 只有主动消息 2.0 的定时路径传，其余路径不传 = 取用户此刻在听的那首。
          */
         frozenMusicSong?: FrozenMusicSong,
+        replyRun?: ReplyRun,
     ) => {
+        const replyStep = <T>(operation: () => Promise<T>) => withReplyCancellation(replyRun, operation);
+        replyRun?.check();
         let content = aiContent;
         /** 落库统一走这里，别直接调 DB.saveMessage —— 漏一处就是一条消息两个时间、重试时还认不出来。 */
-        const persist = (msg: Parameters<typeof DB.saveMessage>[0]) => DB.saveMessage({
+        const persist = (msg: Parameters<typeof DB.saveMessage>[0]) => (replyRun?.saveMessage ?? DB.saveMessage)({
             ...msg,
             ...(messageTimestamp != null ? { timestamp: messageTimestamp } : {}),
             // 卡片自己的字段优先，inheritMeta 只补它没有的键（两边键名本来就不重叠，这里是防御）
             ...(inheritMeta ? { metadata: { ...inheritMeta, ...(msg.metadata || {}) } } : {}),
         });
+
+        const directives = extractContractDirectives(content);
+        content = directives.text;
+        for (const directive of directives.actions) {
+            const [kind, title, spec, ...body] = directive.fields.split('|').map(s => s.trim());
+            const pactKind = ({ 目标:'goal', 打卡:'habit', 胶囊:'capsule', 日程:'appointment' } as const)[kind as '目标'|'打卡'|'胶囊'|'日程'];
+            if (!pactKind || !title || !spec) continue;
+            const delivery = inheritMeta?.activeMsg2?.messageId;
+            const task: Task = { id: delivery ? 'pact-' + charId + '-' + delivery + '-' + directive.index : createLocalId(),
+                title, supervisorId: charId, tone: 'gentle', isCompleted: false, createdBy: 'char', pactKind, createdAt: messageTimestamp ?? Date.now() };
+            if (pactKind === 'habit') {
+                const count = /^(\d{1,3})次?$/.exec(spec);
+                if (!count || Number(count[1]) < 1) continue;
+                task.targetCount = Number(count[1]); task.checkInDates = [];
+            } else if (pactKind === 'appointment') {
+                const when = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})$/.exec(spec);
+                if (!when) continue;
+                const timeZone = deviceContractTimeZone();
+                const stamp = contractTimestamp(when[1], when[2], charTz || timeZone);
+                const local = deviceContractMinute(stamp);
+                if (!local || stamp <= task.createdAt || contractTimestamp(local.date, local.time, timeZone) !== stamp) continue;
+                task.deadline = local.date;
+                task.proposedAppointment = { time: local.time, timeZone, activity: title, charId };
+            } else {
+                if (!parseLocalDateKey(spec)) continue;
+                task.deadline = spec;
+                if (pactKind === 'capsule') {
+                    task.capsuleNote = body.join(' | ').trim();
+                    if (!task.capsuleNote || spec <= getLocalDateKey(new Date(task.createdAt))) continue;
+                }
+            }
+            try {
+                await replyStep(() => DB.saveContractTask(task, undefined, !!delivery, { timestamp: messageTimestamp,
+                    metadata: delivery ? { deliveryId: task.id, source: inheritMeta?.source, activeMsg2: inheritMeta?.activeMsg2 } : undefined }));
+                notifyTimeContractChanged();
+            } catch (error) {
+                replyRun?.check();
+                trackDiaryEvent('角色发起时光契约', { outcome: 'write_failed' });
+                addToast(error instanceof Error ? error.message : '约定保存失败', 'error');
+            }
+        }
+
+        const withoutHandoff = content.replace(SULLY_HELP_COMMAND, '');
+        if (withoutHandoff !== content) {
+            content = withoutHandoff.trim();
+            if (charId === BUILTIN_SULLY_ID) {
+                await replyStep(() => persist({
+                    charId, role: 'assistant', type: 'sully_help_card', content: SULLY_HELP_PREVIEW,
+                }));
+            }
+        }
 
         // COLLAB_FILE — current-chat collaboration mode can hand the user an
         // existing file from the sidecar cabinet. The chat message stores only
@@ -178,28 +246,29 @@ export const ChatParser = {
         if (fileDirectives.requestedTitles.length > 0) {
             content = fileDirectives.visibleText;
             try {
-                const chars = await DB.getAllCharacters();
+                const chars = await replyStep(async () => DB.getAllCharacters());
                 const collaborationEnabled = !!chars.find(char => char.id === charId)?.chatCollaborationEnabled;
                 if (!collaborationEnabled) {
                     console.warn('[CollaborationFileCabinet] 忽略未开启协同能力时的文件标记:', { charId });
                 } else {
-                    const files = await CollaborationStore.listLibraryFiles(charId);
+                    const files = await replyStep(async () => CollaborationStore.listLibraryFiles(charId));
                     for (const requestedTitle of fileDirectives.requestedTitles) {
                         const file = resolveCollaborationFileByTitle(files, requestedTitle);
                         if (!file) {
                             addToast(`文件柜里找不到《${requestedTitle}》，已跳过发送`, 'error');
                             continue;
                         }
-                        await persist({
+                        await replyStep(async () => persist({
                             charId,
                             role: 'assistant',
                             type: 'collaboration_file',
                             content: `[协同文件：${file.name}]`,
                             metadata: collaborationFileMessageMetadata(file),
-                        });
+                        }));
                     }
                 }
             } catch (error) {
+                replyRun?.check();
                 console.warn('[CollaborationFileCabinet] 发送文件失败:', error);
                 addToast('协同文件柜暂时读取失败', 'error');
             }
@@ -207,7 +276,7 @@ export const ChatParser = {
 
         // POKE
         if (content.includes('[[ACTION:POKE]]')) {
-            await persist({ charId, role: 'assistant', type: 'interaction', content: '[戳一戳]' });
+            await replyStep(async () => persist({ charId, role: 'assistant', type: 'interaction', content: '[戳一戳]' }));
             content = content.replace('[[ACTION:POKE]]', '').trim();
         }
 
@@ -222,7 +291,7 @@ export const ChatParser = {
             let amount: string | number | undefined;
             let refId: number | undefined;
             try {
-                const all = await DB.getMessagesByCharId(charId, true);
+                const all = await replyStep(async () => DB.getMessagesByCharId(charId, true));
                 const pendings = all.filter(
                     x => x.type === 'transfer' && x.role === 'user' && !x.metadata?.receipt
                         && (!x.metadata?.status || x.metadata.status === 'pending'),
@@ -246,9 +315,10 @@ export const ChatParser = {
                 if (pending) {
                     amount = pending.metadata?.amount;
                     refId = pending.id;
-                    await DB.updateMessageMetadata(pending.id, (prev) => ({ ...(prev || {}), status: action, resolvedAt: Date.now() }));
+                    await replyStep(async () => DB.updateMessageMetadata(pending.id, (prev) => ({ ...(prev || {}), status: action, resolvedAt: Date.now() })));
                 }
             } catch (e) {
+                replyRun?.check();
                 console.warn('[Transfer] 查待处理转账失败，跳过回执:', e);
                 return;
             }
@@ -256,11 +326,11 @@ export const ChatParser = {
                 console.warn(`[Transfer] 角色想${action === 'accepted' ? '收下' : '退回'}转账，但没有待处理的用户转账，已忽略`);
                 return;
             }
-            await persist({
+            await replyStep(async () => persist({
                 charId, role: 'assistant', type: 'transfer',
                 content: action === 'accepted' ? '[已收款]' : '[已退回]',
                 metadata: { receipt: action, amount, ref: refId },
-            });
+            }));
         };
 
         // TRANSFER — 规范标签 + 模仿历史日志的口语形态一起解析，见 utils/transferFormat.ts。
@@ -271,9 +341,9 @@ export const ChatParser = {
             if (ev.kind === 'send') {
                 // role 固定 'assistant' —— 方向不由文本决定，文本里的方向信息只在
                 // transferFormat 里做过校验（伪造的已被丢弃）。
-                await persist({ charId, role: 'assistant', type: 'transfer', content: '[转账]', metadata: { amount: ev.amount, status: 'pending' } });
+                await replyStep(async () => persist({ charId, role: 'assistant', type: 'transfer', content: '[转账]', metadata: { amount: ev.amount, status: 'pending' } }));
             } else {
-                await resolveUserTransfer(ev.kind === 'accept' ? 'accepted' : 'returned');
+                await replyStep(async () => resolveUserTransfer(ev.kind === 'accept' ? 'accepted' : 'returned'));
             }
         }
 
@@ -315,11 +385,12 @@ export const ChatParser = {
             // 没有这一份才退回「用户此刻在听的那首」——本地聊天走的一直是后者。
             const frozen = normalizeFrozenSong(frozenMusicSong);
             const snap = frozen
-                ? await resolveFrozenSongSnapshot(charId, frozen)
+                ? await replyStep(async () => resolveFrozenSongSnapshot(charId, frozen))
                 : musicHooks.getListeningSnapshot();
             if (snap) {
                 let addedToPlaylistTitle: string | undefined;
                 let playlistCreated = false;
+                let refusedLocalFile = false;
                 if (wantsJoin) {
                     musicHooks.joinListeningTogether(charId);
                 }
@@ -339,34 +410,44 @@ export const ChatParser = {
                             source: frozen ? 'discovered' : 'user',
                             addedAt: Date.now(),
                         };
-                        const added = await musicHooks.addSongToCharPlaylist(charId, playlistSong, target);
-                        if (added) {
+                        const added = await replyStep(async () => musicHooks.addSongToCharPlaylist(charId, playlistSong, target));
+                        if (added && 'refused' in added) {
+                            refusedLocalFile = true;
+                        } else if (added) {
                             addedToPlaylistTitle = added.playlistTitle;
                             playlistCreated = added.created;
                         }
-                    } catch { /* 忽略 */ }
+                    } catch { replyRun?.check(); /* 忽略 */ }
+
                 }
-                await persist({
-                    charId,
-                    role: 'assistant',
-                    type: 'music_card',
-                    content: '[音乐卡片]',
-                    metadata: {
-                        intent,
-                        song: snap,
-                        addedToPlaylistTitle,
-                        playlistCreated,
-                    },
-                });
-                const playlistSuffix = addedToPlaylistTitle
-                    ? (playlistCreated ? `（新建《${addedToPlaylistTitle}》）` : `《${addedToPlaylistTitle}》`)
-                    : '';
-                addToast(
-                    intent === 'join' ? `${charName} 和你一起听` :
-                    intent === 'add' ? `${charName} 把这首加到了${playlistSuffix || '自己歌单'}` :
-                    `${charName} 和你一起听，也加到了${playlistSuffix || '歌单'}`,
-                    'info'
-                );
+                // 没收进歌单就不说收了：卡片只剩「一起听」，单纯收歌的整张卡不出，免得卡片和提示跟事实对不上
+                const shownIntent = wantsAdd && addedToPlaylistTitle === undefined
+                    ? (wantsJoin ? 'join' : null)
+                    : intent;
+                if (shownIntent) {
+                    await replyStep(async () => persist({
+                        charId,
+                        role: 'assistant',
+                        type: 'music_card',
+                        content: '[音乐卡片]',
+                        metadata: {
+                            intent: shownIntent,
+                            song: snap,
+                            addedToPlaylistTitle,
+                            playlistCreated,
+                        },
+                    }));
+                    const playlistSuffix = addedToPlaylistTitle
+                        ? (playlistCreated ? `（新建《${addedToPlaylistTitle}》）` : `《${addedToPlaylistTitle}》`)
+                        : '';
+                    addToast(
+                        shownIntent === 'join' ? `${charName} 和你一起听` :
+                        shownIntent === 'add' ? `${charName} 把这首加到了${playlistSuffix || '自己歌单'}` :
+                        `${charName} 和你一起听，也加到了${playlistSuffix || '歌单'}`,
+                        'info'
+                    );
+                }
+                if (refusedLocalFile) addToast(`${charName} 想收进歌单，但本地导入的歌不能加入角色歌单`, 'info');
             } else {
                 // 两头都空：推送里没冻歌（比如那一刻角色的日程不在听歌的时段，或者是本地
                 // 聊天路径），用户此刻也没在放歌。剩下的选择只有跳过 —— 但静默跳过的结果是
@@ -404,7 +485,7 @@ export const ChatParser = {
                 let url: string | undefined;
                 let desc: string | undefined;
                 try {
-                    const snap = await DB.getLatestHotNewsSnapshot();
+                    const snap = await replyStep(async () => DB.getLatestHotNewsSnapshot());
                     const items = snap?.items || [];
                     // 先精确匹配。模糊匹配只在**唯一命中**时才用：本地这份快照和角色当时看到的
                     // 那份常常不是同一刻，热搜里相似标题成堆（同一件事好几条），挑错一条就是卡片
@@ -426,33 +507,61 @@ export const ChatParser = {
                         desc = hit.desc;
                         if (!source && hit.source) source = hit.source;
                     }
-                } catch { /* 补不到就算了 */ }
+                } catch { replyRun?.check(); /* 补不到就算了 */ }
+
                 if (title) {
-                    await persist({
+                    await replyStep(async () => persist({
                         charId,
                         role: 'assistant',
                         type: 'news_card',
                         content: `[你分享了一个热点：「${title}」${source ? `（来源：${source}）` : ''}${desc ? `——${desc}` : ''}]`,
                         metadata: { source, title, url, desc },
-                    });
+                    }));
                     addToast(`${charName} 分享了一条热点`, 'info');
                 }
             }
             content = content.replace(NEWS_CARD_GLOBAL_RE, '').trim();
         }
 
-        // ADD_EVENT
-        const eventMatch = content.match(/\[\[ACTION:ADD_EVENT\s*\|\s*(.*?)\s*\|\s*(.*?)\]\]/);
-        if (eventMatch) {
-            const title = eventMatch[1].trim();
-            const date = eventMatch[2].trim();
-            if (title && date) {
-                const anni: any = { id: `anni-${Date.now()}`, title: title, date: date, charId };
-                await DB.saveAnniversary(anni);
-                addToast(`${charName} 添加了新日程: ${title}`, 'success');
-                await persist({ charId, role: 'system', type: 'text', content: `[系统: ${charName} 新增了日程 "${title}" (${date})]` });
+        // 云端 classifier 保留 date 余下的整段文本，旧 Worker 也能回放带时刻的提议。
+        const eventTag = /\[\[ACTION:ADD_EVENT\s*\|\s*([^|\]\n]+?)\s*\|\s*([^\]\n]+?)\]\]/g;
+        for (const match of content.matchAll(eventTag)) {
+            const title = match[1].trim(), raw = match[2].trim();
+            const when = /^(\d{4}-\d{2}-\d{2})(?:[ T|]+(\d{2}:\d{2}))?$/.exec(raw);
+            content = content.replace(match[0], '').trim();
+            if (!title || !when || !parseLocalDateKey(when[1])) continue;
+            let date = when[1];
+            let proposedAppointment;
+            if (when[2]) {
+                const timeZone = deviceContractTimeZone();
+                const stamp = contractTimestamp(date, when[2], charTz || timeZone);
+                const local = deviceContractMinute(stamp);
+                if (!local || stamp <= Date.now()) {
+                    addToast('这项约定的时间无效或已过，未加入日历', 'info');
+                    continue;
+                }
+                // 设备时区回拨时同一分钟出现两次。固定约定取第一次，第二次不能悄悄提前一小时。
+                if (contractTimestamp(local.date, local.time, timeZone) !== stamp) {
+                    const note = `${title} 遇到本地夏令时回拨，请在时光契约另选时间。`;
+                    addToast(note, 'info');
+                    await replyStep(() => persist({ charId, role: 'system', type: 'text', content: `[系统: ${note}]` }));
+                    continue;
+                }
+                date = local.date;
+                proposedAppointment = { charId, activity: title, time: local.time, timeZone };
             }
-            content = content.replace(eventMatch[0], '').trim();
+            // 离线结果可能在系统提示落库前中断重放。稳定 ID 和只插入保留用户随后作出的确认/忽略。
+            const delivery = inheritMeta?.activeMsg2?.messageId;
+            const replay = typeof delivery === 'string' && !!delivery;
+            const id = replay ? `anni-push-${charId}-${delivery}-${match.index}` : `anni-${createLocalId()}`;
+            const entry = { id, title, date, charId, ...(proposedAppointment ? { proposedAppointment } : {}) };
+            await replyStep(() => replay ? DB.addChatCalendarEvent(entry) : DB.saveAnniversary(entry));
+            if (typeof window !== 'undefined') notifyTimeContractChanged();
+            const note = proposedAppointment
+                ? `${charName} 提议在 ${date} ${proposedAppointment.time}（${proposedAppointment.timeZone}）「${title}」。可在时光契约确认加入 TA 的日程。`
+                : `${charName} 新增了日程 "${title}" (${date})`;
+            addToast(proposedAppointment ? '收到角色的约定提议，可在时光契约确认' : `${charName} 添加了新日程: ${title}`, 'success');
+            await replyStep(() => persist({ charId, role: 'system', type: 'text', content: `[系统: ${note}]` }));
         }
 
         // SCHEDULE
@@ -479,13 +588,16 @@ export const ChatParser = {
                 );
                 continue;
             }
-            await DB.saveScheduledMessage({ id: `sched-${Date.now()}-${Math.random()}`, charId, content: msgContent, dueAt: dueTime, createdAt: Date.now() });
+            await replyStep(async () => DB.saveScheduledMessage({ id: `sched-${Date.now()}-${Math.random()}`, charId, content: msgContent, dueAt: dueTime, createdAt: Date.now() }));
             try {
-                const hasPerm = await LocalNotifications.checkPermissions();
+                let hasPerm = await replyStep(async () => LocalNotifications.checkPermissions());
+                // iOS 包启动时不申请通知权限，角色第一次约好稍后找你时才问（docs/ios-package.md）。
+                if (IS_IOS_PACKAGE && hasPerm.display.startsWith('prompt')) hasPerm = await replyStep(async () => LocalNotifications.requestPermissions());
                 if (hasPerm.display === 'granted') {
-                    await LocalNotifications.schedule({ notifications: [{ title: charName, body: msgContent, id: Math.floor(Math.random() * 100000), schedule: { at: new Date(dueTime) }, smallIcon: 'ic_stat_icon_config_sample' }] });
+                    await replyStep(async () => LocalNotifications.schedule({ notifications: [{ title: charName, body: msgContent, id: Math.floor(Math.random() * 100000), schedule: { at: new Date(dueTime) }, smallIcon: 'ic_stat_icon_config_sample' }] }));
                 }
-            } catch (e) { console.log("Notification schedule skipped (web mode)"); }
+            } catch (e) { replyRun?.check(); console.log("Notification schedule skipped (web mode)"); }
+
             addToast(`${charName} 似乎打算一会儿找你...`, 'info');
         }
         content = content.replace(scheduleRegex, '').trim();
@@ -494,12 +606,13 @@ export const ChatParser = {
         // 都在 lifeRecords.ts 里；这里只负责取角色档案。取不到就只剥 tag（静默丢弃）。
         if (content.includes('[[LIFE:')) {
             try {
-                const chars = await DB.getAllCharacters();
+                const chars = await replyStep(async () => DB.getAllCharacters());
                 const charProfile = chars.find(c => c.id === charId);
                 content = charProfile
-                    ? await executeLifeDirectives(content, charProfile, addToast, messageTimestamp, inheritMeta)
+                    ? await replyStep(async () => executeLifeDirectives(content, charProfile, addToast, messageTimestamp, inheritMeta, replyRun))
                     : content.replace(/\[\[LIFE:[^\]]*\]\]/g, '').trim();
             } catch (e) {
+                replyRun?.check();
                 console.error('[LifeRecord] parse failed:', e);
                 content = content.replace(/\[\[LIFE:[^\]]*\]\]/g, '').trim();
             }

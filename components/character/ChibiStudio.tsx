@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { useOS } from '../../context/OSContext';
 import { CharacterProfile, ChibiStudioSlotId } from '../../types';
+import HomeFigureStudio from './HomeFigureStudio';
 import { CreatorIframe, type ChibiResult, LIKE520_RECORD_KEY, isSullyChar, sullyPresets } from '../Like520Event';
 import CreatorPartsUploader from './CreatorPartsUploader';
 import { useBlobRefUrl, putImageBlob, dataUrlToBlob, resolveRefToDataUrl } from '../../utils/blobRef';
@@ -210,6 +211,7 @@ export const ChibiShelfPanel: React.FC<{ charId: string; onOpen: () => void }> =
     );
 };
 
+const StickerWorkshop=React.lazy(()=>import("./StickerWorkshop"));
 const ChibiStudio: React.FC<{ charId: string; onClose: () => void }> = ({ charId, onClose }) => {
     const { characters, updateCharacter, addToast } = useOS();
     const char = characters.find(c => c.id === charId);
@@ -218,6 +220,7 @@ const ChibiStudio: React.FC<{ charId: string; onClose: () => void }> = ({ charId
     const [syncConfirm, setSyncConfirm] = useState<ChibiStudioSlotId | null>(null);
     const [syncing, setSyncing] = useState(false);
     const [showUploader, setShowUploader] = useState(false); // 自定义素材工坊（PSD 批量导入）
+    const [showHomeFigure, setShowHomeFigure] = useState(false);
 
     const studio = char?.chibiStudio;
     const rec = char?.specialMomentRecords?.[LIKE520_RECORD_KEY];
@@ -344,6 +347,7 @@ const ChibiStudio: React.FC<{ charId: string; onClose: () => void }> = ({ charId
                         },
                     } : {}),
                     chibiStudio: {
+                        ...prev.chibiStudio,
                         room: { state, updatedAt: now },
                         vr: { state, updatedAt: now },
                         like520: { state, img: dataUrl, updatedAt: now },
@@ -358,6 +362,7 @@ const ChibiStudio: React.FC<{ charId: string; onClose: () => void }> = ({ charId
         setSyncConfirm(null);
     };
 
+    if (showHomeFigure) return <HomeFigureStudio charId={charId} onClose={() => setShowHomeFigure(false)} />;
     // ── 自定义素材工坊（PSD 批量导入）──
     if (showUploader) {
         return <CreatorPartsUploader onClose={() => setShowUploader(false)} />;
@@ -368,7 +373,7 @@ const ChibiStudio: React.FC<{ charId: string; onClose: () => void }> = ({ charId
         const slotMeta = SLOTS.find(s => s.id === editing)!;
         const slotView = views.find(v => v.meta.id === editing);
         return (
-            <div className="fixed inset-0 z-[70] flex flex-col bg-black">
+            <div className="fixed inset-0 z-[70] flex flex-col bg-black" data-statusbar-tone="light">
                 <div className="flex items-center gap-2 px-4 pb-2 shrink-0 text-white"
                     style={{ background: 'linear-gradient(180deg,#241b3f 0%,#120d24 100%)', paddingTop: STUDIO_TOP }}>
                     <button onClick={() => setEditing(null)} className="p-1.5 -ml-1.5 rounded-full active:bg-white/10"><CaretLeft size={20} weight="bold" /></button>
@@ -393,7 +398,7 @@ const ChibiStudio: React.FC<{ charId: string; onClose: () => void }> = ({ charId
 
     // ── 展示柜主页 ──
     return (
-        <div className="fixed inset-0 z-[60] flex flex-col" style={{ background: 'linear-gradient(180deg, #241b3f 0%, #171130 55%, #120d24 100%)' }}>
+        <div className="fixed inset-0 z-[60] flex flex-col" data-statusbar-tone="light" style={{ background: 'linear-gradient(180deg, #241b3f 0%, #171130 55%, #120d24 100%)' }}>
             <StudioStyle />
             {/* 顶栏 */}
             <div className="shrink-0 px-5 pb-3" style={{ paddingTop: STUDIO_TOP }}>
@@ -424,6 +429,8 @@ const ChibiStudio: React.FC<{ charId: string; onClose: () => void }> = ({ charId
             {/* 展示柜（三层展台）——底部给 home 条留白（iOS 全屏 PWA 用 --safe-bottom 兜底） */}
             <div className="flex-1 overflow-y-auto no-scrollbar px-4 space-y-4"
                 style={{ paddingBottom: STUDIO_BOTTOM }}>
+                <React.Suspense fallback={null}><StickerWorkshop key={char.id} char={char}/></React.Suspense>
+                <button onClick={() => setShowHomeFigure(true)} className="w-full min-h-[64px] rounded-2xl border border-white/20 bg-white/10 px-5 py-4 text-left text-white">3D 家园形象 <span className="block text-xs opacity-60 mt-1">{studio?.home3D?.state ? '编辑形象、衣服与体型' : '基于已有手办，捏出家园里的你'}</span></button>
                 {views.map(v => (
                     <DisplayCase key={v.meta.id} view={v}
                         onEdit={() => setEditing(v.meta.id)}

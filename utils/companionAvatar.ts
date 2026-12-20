@@ -85,11 +85,12 @@ export const resolveCompanionPortrait = (
   character: CharacterProfile,
   emotion: AvatarEmotion = 'neutral',
   faces: AvatarFace[] = [],
+  source = character.companionAvatar?.source,
 ): string | undefined => {
   const config = character.companionAvatar;
-  if (config?.source === 'upload') return config.imageRef || character.avatar;
-  if (config?.source !== 'date') return undefined;
-  const sprites = getCompanionDateSprites(character, config.skinSetId);
+  if (source === 'upload') return config?.imageRef || character.avatar;
+  if (source !== 'date') return undefined;
+  const sprites = getCompanionDateSprites(character, config?.skinSetId);
   const emotionKey = companionExpressionKey(emotion, faces);
   return pickSprite(sprites, [emotionKey, 'normal', 'default', ...COMPANION_DATE_EMOTION_KEYS]) || character.avatar;
 };
@@ -104,3 +105,12 @@ export const findCompanionDateSkin = (
   character: CharacterProfile,
   outfitId: string,
 ): SkinSet | undefined => character.dateSkinSets?.find(skin => skin.id === outfitId);
+
+/** Date mode keeps its existing framing; uploaded images no longer inherit it. */
+export const companionPortraitConfig = (character?: CharacterProfile | null) => {
+  const source = companionAvatarSource(character);
+  if (source === 'model') return { scale: 1, x: 0, y: 0 };
+  return character?.companionAvatar?.portraitConfigs?.[source]
+    || (source === 'date' ? character?.spriteConfig : undefined)
+    || { scale: 1, x: 0, y: 0 };
+};

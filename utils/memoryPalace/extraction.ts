@@ -9,6 +9,11 @@ import type { Message } from '../../types';
 import type { MemoryEntity, MemoryNode, MemoryRoom } from './types';
 import type { LightLLMConfig } from './pipeline';
 import { safeFetchJson } from '../safeApi';
+import { isOutputLimitReason, readFinishReason } from '../outputLimit';
+import { resolvePresetName } from '../apiCallLog';
+import { ApplicationErrorReport } from '../networkFailureDiagnosis';
+import type { LlmResponseInfo } from '../llmEndpoint';
+import { readConfiguredEndpointsSnapshot } from '../networkRequestSource';
 import { safeParseJsonArray } from './jsonUtils';
 import { buildSARMemoryBoundaryInstruction, formatMessageForPrompt } from '../messageFormat';
 import { readRecallRuntimeSnapshot } from './trace';
@@ -17,6 +22,25 @@ import { getLocalDateKey } from '../localDate';
 
 function generateId(): string {
     return `mn_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+/** Bound batches by actual prompt text; keep every message intact, including long scenes. */
+export function splitExtractionMessages(messages: Message[], charName: string, userName: string): Message[][] {
+    const batches: Message[][] = [];
+    let batch: Message[] = [];
+    let chars = 0;
+    for (const message of messages) {
+        const size = formatMessageForPrompt(message, charName, userName).length + 50;
+        if (batch.length && (chars + size > 24_000 || batch.length >= 250)) {
+            batches.push(batch);
+            batch = [];
+            chars = 0;
+        }
+        batch.push(message);
+        chars += size;
+    }
+    if (batch.length) batches.push(batch);
+    return batches;
 }
 
 // ─── 共用的 prompt 规则部分 ──────────────────────────
@@ -80,7 +104,7 @@ function buildConversationText(messages: Message[], charName: string, userLabel:
     const pad2 = (n: number) => String(n).padStart(2, '0');
     return messages
         .map((m, index) => {
-            const body = (linkDates ? `[M${index}] ` : '') + formatMessageForPrompt(m, charName, userLabel).slice(0, 600);
+            const body = (linkDates ? `[M${index}] ` : '') + formatMessageForPrompt(m, charName, userLabel);
             const ts = m.timestamp;
             if (!ts || ts <= 0) return body;
             const d = new Date(ts);
@@ -191,7 +215,7 @@ function parseMemoryNodesFromBuffer(
                 && typeof item.relativeTimeSource === 'string' && /^M\d+$/.test(item.relativeTimeSource)) {
                 const source = messages[Number(item.relativeTimeSource.slice(1))];
                 if (source && Number.isFinite(source.timestamp) && source.timestamp > 0
-                    && hasMatchingRelativeSource(memory.content, formatMessageForPrompt(source, '', '').slice(0, 600))) {
+                    && hasMatchingRelativeSource(memory.content, formatMessageForPrompt(source, '', ''))) {
                     memory.relativeTimeAnchor = {
                         dateKey: getLocalDateKey(new Date(source.timestamp)), source: 'message', messageId: source.id,
                     };
@@ -384,6 +408,54 @@ export interface BufferExtractionResult {
 
 // ─── 缓冲区提取：直接从消息提取记忆，不依赖 TopicBox ───
 
+function extractionFailureReport(
+    config: LightLLMConfig, response: LlmResponseInfo, messageCount: number, charName: string, error: unknown,
+) {
+    let host: string | undefined;
+    try { host = new URL(config.baseUrl).host; } catch { /* Invalid endpoint, no safe host to display. */ }
+    const preset = host ? resolvePresetName(config.baseUrl, config.model, config.apiKey) : undefined;
+    const endpoints = readConfiguredEndpointsSnapshot();
+    const base = config.baseUrl.trim().replace(/\/+$/, '');
+    const matchesLight = !!base && base === endpoints.lightLlmBaseUrl?.replace(/\/+$/, '');
+    const matchesMain = !!base && base === endpoints.mainApiBaseUrl?.replace(/\/+$/, '');
+    const apiLabels = [];
+    if (matchesLight !== matchesMain) apiLabels.push(matchesLight ? '记忆宫殿副 API' : '全局主 API');
+    if (preset && preset !== host) apiLabels.push(preset);
+    apiLabels.push(host || '地址无效');
+    const api = apiLabels.join(' / ');
+    const model = config.model || '未填写';
+    const status = response.status;
+    const httpFailure = status !== undefined && (status < 200 || status >= 300);
+    let stage = 'API 请求失败';
+    if (!httpFailure && response.bodyRead) stage = '收到回复后解析失败';
+    else if (!httpFailure && status !== undefined) stage = '已收到响应，但读取正文失败';
+
+    const details = [`角色：${charName}`, `API：${api}`, `请求模型：${model}`];
+    if (status) details.push(`HTTP ${status}`);
+    // Response previews can contain the prompt or private memory. Only expose known, safe reasons.
+    const message = error instanceof Error ? error.message : '';
+    if (message.startsWith('记忆提取输出被截断')) details.push('模型输出被截断');
+    else if (message.startsWith('记忆提取未返回有效 JSON') || message.startsWith('API返回了无效JSON') || error instanceof SyntaxError) details.push('回复格式不是有效的 JSON');
+    else if (message.startsWith('API返回了HTML')) details.push('接口返回了 HTML 页面');
+    else if (message.startsWith('API返回了空响应') || message.startsWith('API流式响应未返回有效数据')) details.push('响应正文为空');
+    else if (status === 401 || status === 403 || /invalid[_ ]api[_ ]key|unauthorized/i.test(message)) details.push('API 密钥无效或无权限');
+    else if (status === 402 || /insufficient[_ ](?:quota|balance)|余额不足/i.test(message)) details.push('账户余额或配额不足');
+    else if (status === 429 || /rate[_ ]limit|too many requests/i.test(message)) details.push('触发请求频率限制');
+    else if (/model[_ ]not[_ ]found|does not exist/i.test(message)) details.push('模型名称不存在或不可用');
+    else if (/context[_ ]length|maximum context|token.*limit/i.test(message)) details.push('上下文长度超出模型上限');
+    else if (/Anthropic 流式连接提前结束/.test(message)) details.push('流式传输提前断开');
+    else if (/^(Type error|Failed to fetch|Load failed|NetworkError(?: when attempting to fetch resource\.?)?|aborted|timeout \d+ms)$/i.test(message)) details.push(message.slice(0, 80));
+
+    return new ApplicationErrorReport('记忆宫殿 · 记忆提取', {
+        title: `缓冲区提取失败（${messageCount} 条消息）· ${stage}`,
+        action: details.join(' · '),
+    }, {
+        attributionMode: 'explicit', appName: '记忆宫殿', purpose: '记忆提取', charName,
+        category: 'llm', operation: stage, method: 'POST', host, configSource: api, model,
+        ...(status ? { httpStatus: status } : {}),
+    });
+}
+
 /**
  * 从消息缓冲区直接提取记忆节点。
  * 用于缓冲区机制：积累的聊天消息达到阈值后，一次 LLM 调用提取记忆。
@@ -402,6 +474,20 @@ export async function extractMemoriesFromBuffer(
     pinnedMemories?: PinnedMemoryRef[],
 ): Promise<BufferExtractionResult> {
     if (messages.length === 0) return { memories: [], crossTimeLinks: [], eventBoxHints: [], unpinIds: [], corrections: [] };
+
+    const batches = splitExtractionMessages(messages, charName, userName || '用户');
+    if (batches.length > 1) {
+        const result: BufferExtractionResult = { memories: [], crossTimeLinks: [], eventBoxHints: [], unpinIds: [], corrections: [] };
+        for (const batch of batches) {
+            const next = await extractMemoriesFromBuffer(batch, charId, charName, llmConfig, charContext, userName, relatedMemories, pinnedMemories);
+            result.memories.push(...next.memories);
+            result.crossTimeLinks.push(...next.crossTimeLinks);
+            result.eventBoxHints.push(...next.eventBoxHints);
+            result.unpinIds.push(...next.unpinIds);
+            result.corrections.push(...next.corrections);
+        }
+        return result;
+    }
 
     const includeEntities = readRecallRuntimeSnapshot().featureFlagsSnapshot.recallRouter;
     const linkDates = relativeTimeEnabled();
@@ -462,14 +548,18 @@ date 必填，按该记忆实际发生当天填（参考消息行首的时间戳
 pinDays 仅在需要置顶时才写，大多数记忆不需要。
 如果对话过于琐碎无值得记忆的内容，返回空数组 []。`;
 
+    const responseInfo: LlmResponseInfo = {};
     try {
         const data = await safeFetchJson(
             `${llmConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`,
             {
+                __sullyResponseInfo: responseInfo,
+                // 下面自己认「达到输出上限」并给了专门的处理
+                __sullyAllowEmptyOutput: true,
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${llmConfig.apiKey}`,
+                    'Authorization': `Bearer ${llmConfig.apiKey || 'sk-none'}`,
                 },
                 body: JSON.stringify({
                     model: llmConfig.model,
@@ -484,14 +574,18 @@ pinDays 仅在需要置顶时才写，大多数记忆不需要。
                     stream: false,
                 }),
             },
-            2, 180_000, { appName: '记忆宫殿', purpose: '记忆提取' }
+            2, 180_000, { appId: 'memorypalace', appName: '记忆宫殿', charId, charName, purpose: '记忆提取' }
         );
 
+        responseInfo.bodyRead = true;
         const reply = data.choices?.[0]?.message?.content || '';
+        if (isOutputLimitReason(readFinishReason(data))) {
+            throw new Error('记忆提取输出被截断，请降低每批原文数量后重试');
+        }
         const parsed = safeParseJsonArray(reply);
 
-        if (parsed.length === 0 && reply.trim().length > 0) {
-            console.warn(`🏰 [Extraction] LLM 返回了内容但 JSON 解析为空数组，可能格式异常。原始回复前200字: ${reply.slice(0, 200)}`);
+        if (parsed.length === 0 && !/^\s*(?:```(?:json)?\s*)?\[\s*\]\s*(?:```)?\s*$/i.test(reply)) {
+            throw new Error('记忆提取未返回有效 JSON，原文保留，请重试');
         }
 
         console.log(`🏰 [Extraction] 缓冲区提取完成：从 ${messages.length} 条消息中提取 ${parsed.length} 条记忆`);
@@ -547,8 +641,8 @@ pinDays 仅在需要置顶时才写，大多数记忆不需要。
 
         return { memories, crossTimeLinks, eventBoxHints, unpinIds, corrections };
 
-    } catch (err: any) {
-        console.error(`❌ [Extraction] 缓冲区提取失败 (${messages.length} 条消息):`, err.message);
-        return { memories: [], crossTimeLinks: [], eventBoxHints: [], unpinIds: [], corrections: [] };
+    } catch (err) {
+        console.error(extractionFailureReport(llmConfig, responseInfo, messages.length, charName, err));
+        throw err;
     }
 }

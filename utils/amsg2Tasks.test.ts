@@ -1,9 +1,10 @@
 // utils/amsg2Tasks.test.ts
+import { OUTPUT_LIMIT_MARKER, outputLimitMessage } from './outputLimit';
+import { textErrorAdvice } from './errorSelfCheck';
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
-  MAX_ACTIVE_TASKS_PER_CHAR,
   REPLACE_CANCEL_FAILED_NOTE,
   applyRemoteTaskDelta,
   applyScheduledTask,
@@ -62,10 +63,6 @@ describe('amsg2Tasks helpers', () => {
     const daily = task({ taskUuid: 'daily000-0000-0000-0000-000000000000', firstSendTime: new Date(now - 100 * H).toISOString(), recurrenceType: 'daily' });
     expect(pruneStaleTasks([stale, recent, daily], now).map((t) => shortTaskId(t.taskUuid)))
       .toEqual(['recent00', 'daily000']);
-  });
-
-  it('封顶常量为 5', () => {
-    expect(MAX_ACTIVE_TASKS_PER_CHAR).toBe(5);
   });
 
   // 同步门（amsgStateSync）依赖 hasActiveAiTask：只要还有「待触发的非 fixed 任务」才同步 fire_pack。
@@ -284,6 +281,16 @@ describe('describeTaskProgress', () => {
     // 非终态的远端 status（pending 等）不改变原口径。
     expect(describeTaskProgress(fired, new Set([fired.taskUuid]), now, 'pending')).toBe('已到点·待处理');
   });
+
+  it('云端后台任务处于暂停态（cronPaused=true）→ 未消费任务显示暂停态，已触发与发送失败保持原判', () => {
+    expect(describeTaskProgress(pending, new Set([pending.taskUuid]), now, 'pending', true)).toBe('后台已暂停');
+    expect(describeTaskProgress(pending, null, now, undefined, true)).toBe('后台已暂停');
+    expect(describeTaskProgress(fired, new Set([fired.taskUuid]), now, 'pending', true)).toBe('已暂停·待恢复');
+    expect(describeTaskProgress(fired, null, now, undefined, true)).toBe('已暂停·待恢复');
+    // 暂停前已经处理完或终态失败的任务仍按既有事实展示
+    expect(describeTaskProgress(fired, new Set(), now, undefined, true)).toBe('已触发');
+    expect(describeTaskProgress(fired, new Set([fired.taskUuid]), now, 'failed', true)).toBe('发送失败');
+  });
 });
 
 // ─── 远端 lastError（上一次没发出去的原因）的收敛与人话 ───
@@ -352,6 +359,14 @@ describe('describeRemoteLastError', () => {
     expect(text).not.toContain('Request URL');
   });
 
+  it('上游破折号后是 HTML 网关错误页时保留状态码与标题摘要，不把 <!DOCTYPE html> 糊上卡片', () => {
+    const reason = 'AI API error: 502 Bad Gateway. Request URL: https://api.example.com/v1/chat/completions\n'
+      + '  — <!DOCTYPE html><html><head><title>502: Bad gateway</title></head><body>Cloudflare</body></html>';
+    const text = describeRemoteLastError({ reason }, fmt)!;
+    expect(text).toContain('502 Bad Gateway');
+    expect(text).not.toContain('<!DOCTYPE');
+  });
+
   it('推送订阅失效（pushStatus 410 / 404）说该去重置订阅，不报原始错误', () => {
     const text = describeRemoteLastError(
       { reason: 'Web Push delivery failed: 410 Gone — …', pushStatus: 410 }, fmt,
@@ -393,6 +408,15 @@ describe('describeInstantChatFailure', () => {
       .toBe('模型这轮没有生成内容（空输出或拒答）');
     expect(describeInstantChatFailure({ reason: 'side-effects-only' }))
       .toBe('角色这轮只做了动作，没有文字回复');
+  });
+
+  it('empty-generation 带 outputLimit：一句短的原因和去处，句末不带句号（调用方还要往后接）', () => {
+    const text = describeInstantChatFailure({ reason: 'empty-generation', outputLimit: true })!;
+    expect(text).toBe('输出上限（max_tokens）太小，可以调低思考或调大「私聊最大生成 Token」');
+    expect(text).toContain(OUTPUT_LIMIT_MARKER);
+    expect(text.length).toBeLessThan(outputLimitMessage().length / 2);
+    // 落进聊天的整句，自检照样认得出是输出上限
+    expect(textErrorAdvice(`[即时对话没能完成：${text}。可以重新发一次。]`)?.title).toContain('输出上限（max_tokens）太小');
   });
 
   it('一长串原始报错照样截断；没有 lastError → null', () => {
@@ -617,7 +641,7 @@ describe('buildFireTaskListBlock', () => {
   });
 
   // 回归守卫：这一块以前只说「别重复排、也别当它们不存在」，没说「别念出来」。
-  // 短 id 和「遇忙作废」是纯系统腔，被角色照着复述出来就是当场穿帮。
+  // 短 id 和「到点看情况」是纯系统腔，被角色照着复述出来就是当场穿帮。
   it('带防复述约束（跟平时聊天那份共用同一句）', () => {
     const block = buildFireTaskListBlock([fireTask()], { nowMs: NOW, tzId: 'UTC' });
     expect(block).toContain(AMSG2_SCHEDULE_SECRECY_NOTE);
@@ -631,11 +655,11 @@ describe('buildFireTaskListBlock', () => {
     })).toBe('');
   });
 
-  it('带上模式与防穿帮策略——角色要据此判断这条会不会被让路', () => {
+  it('带上模式与到点策略——角色要据此判断这条到点会不会照发', () => {
     const block = buildFireTaskListBlock([fireTask({ expirePolicy: 'force', mode: 'prompted', promptHint: '叫他起床' })], {
       nowMs: NOW, tzId: 'UTC',
     });
-    expect(block).toContain('强制发送');
+    expect(block).toContain('到点必发');
     expect(block).toContain('叫他起床');
   });
 });
@@ -738,7 +762,8 @@ describe('设置面板的启用开关落盘', () => {
   const toggleHandler = modal.match(/const handleToggleEnabled[\s\S]*?\n  \};/)?.[0] ?? '';
 
   it('开关接的是会写库的 handler，不是裸 setEnabled', () => {
-    expect(modal).toMatch(/onClick=\{handleToggleEnabled\}/);
+    // 开关是全站 Switch，回调挂在 onChange 上。
+    expect(modal).toMatch(/onChange=\{handleToggleEnabled\}/);
     expect(modal).not.toMatch(/onClick=\{\(\) => setEnabled\(!enabled\)\}/);
   });
 
@@ -747,7 +772,7 @@ describe('设置面板的启用开关落盘', () => {
     expect(toggleHandler).toMatch(/onSave\(/);
   });
 
-  it('只有「开」就地落盘，「关」留给「关闭 2.0」按钮先取消远端任务', () => {
+  it('只有「开」就地落盘，「关」留给底部「确认关闭」按钮先取消远端任务', () => {
     // 就地写 enabled:false 的话，该角色在远端的任务没人取消，会变成面板看不见、
     // 却照样到点触发的幽灵任务。
     expect(toggleHandler).toMatch(/if \(turningOn\)[\s\S]*?onSave\(/);

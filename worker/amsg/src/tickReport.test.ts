@@ -11,6 +11,7 @@ import {
   createD1Adapter,
   deriveUserEncryptionKey,
   encryptForStorage,
+  SCHEMA_VERSION,
 } from '@rei-standard/amsg-server/cloudflare';
 import worker, { amsgSerializeKey } from './index';
 import {
@@ -20,6 +21,7 @@ import {
   readRecentFailures,
   readTickFailure,
   recordTickOutcome,
+  writeDiagnosticValue,
   type TickReportDb,
 } from './tickReport';
 
@@ -83,13 +85,14 @@ const insertTask = async (d1: ReturnType<typeof createD1>, row: {
   createdAt?: string;
   updatedAt?: string;
   lastError?: Record<string, unknown> | null;
+  metadata?: Record<string, unknown>;
 }) => {
   seq += 1;
   const uuid = `task-${seq}`;
   const payload = JSON.stringify({
     contactName: row.contactName ?? '小明',
     messageType: row.messageType ?? 'prompted',
-    metadata: { charId: row.charId ?? 'char-a' },
+    metadata: { charId: row.charId ?? 'char-a', ...row.metadata },
   });
   const encrypted = await encryptForStorage(payload, await deriveUserEncryptionKey(USER_ID, MASTER_KEY));
   d1.raw.prepare(
@@ -184,7 +187,7 @@ describe.skipIf(!sqlite)('定时任务细账（真 SQLite）', () => {
   });
 
   describe('readRecentFailures', () => {
-    it('只列最近 24 小时彻底没发出去的：一次性失败、循环跳过；即时对话和还在重试的不列', async () => {
+    it('只列最近 24 小时彻底没发出去的：一次性失败、循环跳过、后台任务；即时对话和还在重试的不列', async () => {
       const d1 = await createSchemaDb();
       const failed = await insertTask(d1, {
         status: 'failed', nextSendAt: iso(-90), updatedAt: iso(-60),
@@ -197,6 +200,13 @@ describe.skipIf(!sqlite)('定时任务细账（真 SQLite）', () => {
       await insertTask(d1, {
         messageType: 'instant', status: 'failed', nextSendAt: iso(-20), updatedAt: iso(-10),
         lastError: { at: iso(-10), occurrence: iso(-20), reason: '即时对话的错' },
+        metadata: { amsgInstantChat: true },
+      });
+      // 回归守卫：后台任务也是 instant 行，不能跟着即时对话一起被按类型筛掉。
+      const job = await insertTask(d1, {
+        messageType: 'instant', status: 'failed', nextSendAt: iso(-40), updatedAt: iso(-30),
+        lastError: { at: iso(-30), occurrence: iso(-40), reason: '门牌整理的错' },
+        metadata: { amsgKind: 'plate-consolidate' },
       });
       await insertTask(d1, {
         status: 'failed', nextSendAt: iso(-3000), updatedAt: iso(-10),
@@ -208,8 +218,9 @@ describe.skipIf(!sqlite)('定时任务细账（真 SQLite）', () => {
       });
 
       const failures = await readRecentFailures(d1 as unknown as TickReportDb, options);
-      expect(failures.map((f) => [f.uuid, f.outcome])).toEqual([[skipped, 'skipped'], [failed, 'failed']]);
-      expect(failures[1].error.reason).toBe('401 Invalid token');
+      expect(failures.map((f) => [f.uuid, f.outcome])).toEqual([[job, 'failed'], [skipped, 'skipped'], [failed, 'failed']]);
+      expect(failures[0].kind).toBe('plate-consolidate');
+      expect(failures[2].error.reason).toBe('401 Invalid token');
     });
   });
 
@@ -274,16 +285,57 @@ describe.skipIf(!sqlite)('定时任务细账（真 SQLite）', () => {
       })).toBeNull();
     });
 
+    it('清理云端数据那一段出错、消息照常投递的一跳：记清理的错', () => {
+      expect(pickTickFailure({
+        ok: true,
+        summary: { details: { failedTasks: [] } },
+        cloudCleanupCause: { stage: 'cloud-cleanup', name: 'D1_ERROR', message: 'no such table: x', code: null },
+      })).toEqual({ stage: 'cloud-cleanup', name: 'D1_ERROR', message: 'no such table: x', code: null });
+    });
+
+    it('投递和清理同一跳都出错：记投递的那个', () => {
+      const cloudCleanupCause = { stage: 'cloud-cleanup', name: 'D1_ERROR', message: 'cleanup boom' };
+      expect(pickTickFailure({
+        ok: false,
+        cause: { stage: 'tick', name: 'D1_ERROR', message: 'tick boom' },
+        cloudCleanupCause,
+      })?.message).toBe('tick boom');
+      expect(pickTickFailure({
+        ok: true,
+        summary: { details: { failedTasks: [{ taskId: 3, reason: 'write boom', status: 'claim_failed' }] } },
+        cloudCleanupCause,
+      })?.stage).toBe('claim_failed');
+    });
+
     it('scheduled() 整轮挂了会记进库，细账里读得到原话', async () => {
       vi.spyOn(console, 'error').mockImplementation(() => {});
       vi.spyOn(console, 'warn').mockImplementation(() => {});
       const d1 = createD1(); // 一张表都没有：上游捞任务那一步必挂
+      // 每跳开头会自己补表（见 autoUpdate.ensureSchemaOnce），先把「这版查过了」的记号
+      // 写好让它跳过，空库才真的空到上游那一步。
+      await writeDiagnosticValue(d1 as unknown as TickReportDb, 'schema_ensured', JSON.stringify({ ensuredFor: SCHEMA_VERSION, failedAtMs: null }));
       await (worker as any).scheduled({ scheduledTime: Date.now(), cron: '* * * * *' }, envWith(d1));
 
       const record = await readTickFailure(d1 as unknown as TickReportDb);
+      // 空库上清理云端数据和捞任务两段都会挂，记下来的是拦住投递的那个。
       expect(record?.stage).toBe('tick');
       expect(record?.message).toContain('no such table');
       expect(record?.ongoing).toBe(true);
+    });
+
+    /**
+     * 回归守卫：换过代码之后的第一跳要自己把表补齐。以前靠前端更新完点一次「重新连接」
+     * 建表，后台自动换了代码时页面多半没开着，不自己补的话 cron 会因为缺表每分钟静默挂。
+     */
+    it('空库跑一跳：表由这一跳自己建出来，整轮不报错', async () => {
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const d1 = createD1();
+      await (worker as any).scheduled({ scheduledTime: Date.now(), cron: '* * * * *' }, envWith(d1));
+
+      const tables = d1.raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row: any) => row.name);
+      expect(tables).toContain('scheduled_messages');
+      expect(await readTickFailure(d1 as unknown as TickReportDb)).toBeNull();
     });
   });
 

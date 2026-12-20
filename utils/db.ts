@@ -1,5 +1,63 @@
-import { toMountedWorldbook } from './worldbook';
+import { saveCompanionCustomAction, type CompanionCustomAction } from './companionWardrobe';
+import { syncContractNote, appointmentIndex, readContractRecords, writeCalendarRecord } from './contractCalendarStore';
+import { stripContractSlots } from './contractAppointments';
+import { prepareScheduleWrite, readScheduleCover } from './scheduleCover';
+import { putMessageVoice, readMessageVoice, deleteMessageVoice, type TtsAudioSource, type StoredMessageVoice } from './messageVoiceStorage';
+import { spaceDatabaseName, SESSION_SPACE_ID, DEFAULT_SPACE_ID, createSpaceStorage, rawSpaceStorage, listUserSpaces, assertUserSpaceAvailable } from './userSpaces';
+import { clearEmojiOriginals } from './emojiOriginals';
+import { openBackupReadSnapshot } from './backupReadSnapshot';
+import { restoreBankMedia } from './bank/cafeBackupMedia';
+import { openLegacyMessageRows, prepareMessageBatches, restoreMessageMedia, restoreGalleryMedia } from './backupMessageRows';
+import { restoreBackupTablePages } from './backupTableRestore';
+import { writeBackupPage } from './backupPageWriter';
+import { approxRecordBytes, PAGE_BYTE_BUDGET } from './backupPageReader';
+import { BUILTIN_SULLY_ID } from './sullyIdentity';
+import { patchEmojiOriginal } from './emojiBackup';
+import { withSharedAssetLock, canCoordinateAssetDeletion } from './sharedAssetLock';
+import { readLocalCursor } from './localRead';
+import { isLargeValueReadError, readStoreByKey } from './indexedDbRead';
+import { getLocalDateKey, isRecordableLifeDate } from './localDate';
+import { restorePetMedia } from './desktopPet/media';
+import { restoreUserProfileMedia } from './userProfileMedia';
+import { legacyStickerGroupOwner, stickerGroupFor } from './desktopPet/stickerCard';
+import { applyFriendFeedMedia, collectFriendFeedMedia, isActivityTextAsset, closetPictureOwner, withoutPetObservation } from './activityBackup';
+import { isFontLibraryAsset } from './fontLibrary';
+import { HELP_HISTORY_KEY, helpTextHistory, restoreHelpMedia } from './sullyHelpBackup';
+import { forgetDatabase, noteDatabaseCreated, noteDatabaseOpened, reportDatabaseFailure } from './databaseHealth';
+import { trackEvent } from './analytics';
+import {
+    deleteCharacterSafetySnapshots,
+    deleteSpaceSafetySnapshots,
+    isUnreadableRecordError,
+    recoverCharacterFromSafetySnapshot,
+    scheduleCharacterSafetySnapshot,
+    seedMissingCharacterSafetySnapshots,
+    writeCharacterSafetySnapshotNow,
+} from './characterSafetySnapshots';
+import { associateDatabaseOpen, beginDatabaseOpen, recordDatabaseOpen } from './databaseOpenDiagnostics';
+import {migrateLegacyWhiteboxPresets} from './legacyWhiteboxPresets';
+import {restoreDecorationMedia} from './decorationMediaBackup';
+import {exportBeautyPreferences,importBeautyPreferences} from './beautyPreferencesBackup';
+import {exportBeautyAuthorBackup,importBeautyAuthorBackup} from './beautyAuthorBackup';
+import { toMountedWorldbook, upsertMountedWorldbooks, worldbookSwitchesDiffer } from './worldbook';
+import { persistCharacterWithHomeMessages } from './homeMessageBridge';
+import { buildPhoneEvidenceChatCard, phoneEvidenceDeliveryId, applyPhoneEvidenceChatLink, PHONE_EVIDENCE_SYNCED } from './phoneEvidence';
+import { mergePhoneGeneration, PHONE_GENERATION_COMMITTED, type PhoneGeneration } from './phoneGeneration';
+import { calibratedDeliveryKey } from './chatDeliveryReceipts';
+import {deleteLinkedSecretNotes, announceSecretNotesChanged} from './secretNote';
+import { stripLeakedAttrs } from './vrWorld/prompts';
+import {
+    announceLibraryDeletionEffects,
+    applyLibraryCardDeletionsInTx,
+    stripDanglingAnnotationTargets,
+    syncAnnotationToLibraryCard,
+    VR_ANNOTATIONS_UPDATED,
+} from './vrWorld/libraryAnnotations';
+import { ensureStoryTimelineRepair, invalidateStoryTimelineRepair } from './storyTheaterTimeline';
+
 import { orderWorldEpisodes } from './worldHome/episodeOrder';
+import type { InstalledCustomApp, CustomAppDataRecord, CustomAppWriteRecord } from './customApps/types';
+import { mergeRestoredCustomAppIcon, sanitizeRestoredCustomApps } from './customApps/restoredApps';
 
 
 
@@ -9,7 +67,7 @@ import {
     GalleryImage, FullBackupData, GroupProfile, SocialPost, StudyCourse, GameSession, Worldbook, NovelBook, Emoji, EmojiCategory,
     BankTransaction, SavingsGoal, BankFullState, DollhouseState, XhsStockImage, XhsActivityRecord, XhsOwnedPost, SongSheet, QuizSession, GuidebookSession,
     LifeSimState, HandbookEntry, Tracker, TrackerEntry, HotNewsSnapshot,
-    LifeRecord, MedPlan, LifeRecordSettings, CharacterGroup,
+    LifeRecord, MedPlan, LifeRecordSettings, WorkoutRoutine, CharacterGroup,
     VRWorldNovel, VRLibraryCategory, VRNovelAnnotation, CustomCreatorPart, VRMusicRoomState, VRGuestbookState, VRScript, VRStagedPlay, VRLetter,
     WorldProfile, WorldEpisode, StoryTheaterEntry, StoryTheaterPreset, StoryTheaterMask
 } from '../types';
@@ -18,19 +76,34 @@ import { exportSignalLocal, importSignalLocal } from './vrWorld/signal';
 import { exportLuckinLocal, importLuckinLocal } from './luckinMcpClient';
 import { exportMcdLocal, importMcdLocal } from './mcdMcpClient';
 import { exportMcpLocal, importMcpLocal } from './mcpClient';
+import { exportHome3DLocal, importHome3DLocal, HOME3D_LOCAL_KEYS } from './home3DBackup';
 import { exportAmsg2GlobalConfig, importAmsg2GlobalConfig } from './activeMsgStore';
+import { exportUserLocationSettings, importUserLocationSettings } from './userLocationBackup';
+import { exportSubtitleSettings, importSubtitleSettings } from './chatTranslationStyle';
+import { validateUserLocationConfig } from './userLocationPrivacy';
 import { exportWorldHomeLocal, importWorldHomeLocal } from './worldHome/localBackup';
 import { exportDesktopSkinLocal, importDesktopSkinLocal } from './desktopSkinBackup';
+import { isMediaOnlyBackup, pendingBackupField, readBackupField } from './backupFormat';
 import { editLibrary, VR_LIBRARY_RECORD, type LibraryEdit } from './vrWorld/library';
 
-const DB_NAME = 'AetherOS_Data';
+const DB_NAME = spaceDatabaseName('AetherOS_Data');
 // v67：两条并行线各自用掉了 v65/v66（A线: blob_assets + 生活记录；B线: room_plates 门牌 + digest_reports 消化日志），
 // 合并后统一推到 67——建表全部走幂等的 if(!contains)，任一侧的 v66 老库升级时都会补齐缺的那组表。
 // v68：character_groups 角色分组（神经链接"文件夹"，见 types.ts CharacterGroup）。
 // v69：见面·剧情条目与糯米机原生预设。正文继续复用 messages 表，避免再造会话存储。
 // v70：剧场面具箱（原创人物面具）；角色面具仍只存 characterId，不复制神经链接资料。
 // v71：角色小红书伪主页；发帖归属与可删除的自由活动日志分离。
-const DB_VERSION = 71;
+// v72: home projection reads only home-source rows, never scans private-chat history.
+// v73: direct home-turn lookups for incremental journal writes.
+// v74: merge master delivery lookup with both home indexes, including existing v73 databases.
+// v75：桌面组件只读用得到的那一点——courses/games 加 widgetDigest 覆盖索引，guidebook 加 charId_lastPlayedAt，
+//      memory_nodes 加 charId_pinnedUntil（见 docs/launcher-widgets.md「取数规则」）。都是在已有表上建索引，老数据照常可读。
+// v76：只索引用户明确排入角色日程的记录。未关联和待确认的记录没有索引项。
+// v78：生活记录独立 App 新增 workout_routines（跟练动作本）。
+// v79：自定义 App（custom_apps 已安装的包，custom_app_data 各 App 自己的键值数据，见 docs/custom-apps.md）。
+//      有的测试库在更早的版本号上就建了这两张表，所以建表和建索引都按「不存在才建」写，不看 oldVersion。
+// v80：自定义 App 的写入记录 custom_app_writes（每笔写入一行，按 appId 建索引，见 docs/custom-apps.md「写入记录与撤销」）。
+const DB_VERSION = 80;
 
 const STORE_CHARACTERS = 'characters';
 const STORE_CHAR_GROUPS = 'character_groups'; // 角色分组定义（角色通过 groupId 指向；与群聊 groups 无关）
@@ -82,16 +155,75 @@ const STORE_VR_SETTINGS = 'vr_settings';          // 彼方设置单例：独立
 const STORE_API_CALL_LOG = 'api_call_log';        // 全局 API 调用记录单例（id='log'，保留近 5 天）
 const STORE_WORLDS = 'worlds';                    // 家园·世界定义（成员/NPC/居住/关系/模式）
 const STORE_WORLD_EPISODES = 'world_episodes';    // 家园·演绎历史（每轮一条，index worldId）
-const STORE_LIFE_RECORDS = 'life_records';        // 生活记录：生理期/药盒打卡/锻炼（记账走 bank_transactions）
+const STORE_LIFE_RECORDS = 'life_records';        // 生活记录：饮食/饮水/睡眠/生理期/药盒打卡/锻炼（记账走 bank_transactions）
 const STORE_MED_PLANS = 'med_plans';              // 药盒计划（每天几点吃什么药）
-const STORE_LIFE_SETTINGS = 'life_record_settings'; // 生活记录设置单例（id='main'：周期长度等）
+const STORE_LIFE_SETTINGS = 'life_record_settings'; // 生活记录设置单例（id='main'：周期长度/关注营养指标等）
+const STORE_WORKOUT_ROUTINES = 'workout_routines'; // 跟练动作本（视频抽帧/AI 拆解的动作清单与时长）
 const STORE_STORY_THEATERS = 'story_theaters';       // 见面·剧情条目（消息用 story-theater:${id}）
 const STORE_STORY_THEATER_PRESETS = 'story_theater_presets'; // 糯米机原生剧情预设
 const STORE_STORY_THEATER_MASKS = 'story_theater_masks'; // 剧场原创人物面具
+const STORE_CUSTOM_APPS = 'custom_apps';           // 自定义 App：已安装的包（主键 id = manifest.id）
+const STORE_CUSTOM_APP_DATA = 'custom_app_data';   // 自定义 App 自己的键值数据（主键 [appId, key]）
+const STORE_CUSTOM_APP_WRITES = 'custom_app_writes'; // 自定义 App 写回主应用的记录（主键 id，索引 appId）
 
 // API 调用记录：保留近 5 天，超期丢弃；再加一个硬上限防止异常情况撑爆
 const API_CALL_LOG_MAX_AGE_MS = 5 * 24 * 60 * 60 * 1000;
 const API_CALL_LOG_MAX_ENTRIES = 2000;
+
+// ─── 桌面组件用的摘要（docs/launcher-widgets.md「取数规则」） ───
+// 课程带整本教材原文、跑团带全部日志，单条记录就很大。保存时顺手算一份几十字的摘要放在记录自己身上，
+// 再在摘要上建索引：读索引键（openKeyCursor）就拿到了要显示的字段，记录本身一行都不读。
+// 摘要跟记录同生同灭，备份、恢复、删除都不会让它和正文对不上；缺摘要的旧记录由读的一方补一次。
+// 改了摘要里的字段就换个字段名和索引名，让旧摘要整体失效重算，不要原地改顺序。
+export const WIDGET_DIGEST_INDEX = 'widgetDigest';
+/** [最近学习时间, 课程名, 当前章节名, 总进度 0–100, 当前章节序号, 章节总数] */
+export type CourseWidgetDigest = [number, string, string, number, number, number];
+/** [最近游玩时间, 标题, 主题, HP, SAN, 金币, 地点, 最后一句 GM 台词] */
+export type GameWidgetDigest = [number, string, string, number, number, number, string, string];
+/** 当天 API 调用的汇总，跟调用记录同一张表、同一个事务写，记录页清空时一起清。 */
+export const API_USAGE_DAILY_ID = 'usage-daily';
+export interface ApiUsageDay { calls: number; failures: number; tokens: number }
+
+// 索引键只收数字和字符串，NaN、undefined 会让这条记录整个不进索引
+const digestNumber = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value : 0;
+const digestText = (value: unknown, max = 60) => typeof value === 'string' ? value.trim().slice(0, max) : '';
+
+/** 一段话的第一句（到句末标点或换行为止），太长截断。 */
+export function firstSentence(text: string, max = 60): string {
+    const flat = text.replace(/[*_#>`]/g, '').trim();
+    const match = flat.match(/^[^\n。！？!?…]*[。！？!?…]*/);
+    const sentence = (match?.[0] || flat).trim();
+    return sentence.length > max ? `${sentence.slice(0, max)}…` : sentence;
+}
+
+export function courseWidgetDigest(course: StudyCourse, studiedAt: number): CourseWidgetDigest {
+    const chapters = Array.isArray(course.chapters) ? course.chapters : [];
+    const index = Math.min(Math.max(0, digestNumber(course.currentChapterIndex)), Math.max(0, chapters.length - 1));
+    return [digestNumber(studiedAt), digestText(course.title), digestText(chapters[index]?.title), Math.min(100, Math.max(0, Math.round(digestNumber(course.totalProgress)))), index, chapters.length];
+}
+
+export function gameWidgetDigest(game: GameSession): GameWidgetDigest {
+    const logs = Array.isArray(game.logs) ? game.logs : [];
+    let gmLine = '';
+    for (let i = logs.length - 1; i >= 0; i--) {
+        if (logs[i]?.role === 'gm' && typeof logs[i].content === 'string' && logs[i].content.trim()) { gmLine = firstSentence(logs[i].content); break; }
+    }
+    const status = game.status || ({} as GameSession['status']);
+    return [digestNumber(game.lastPlayedAt), digestText(game.title), digestText(game.theme, 20), digestNumber(status.health), digestNumber(status.sanity), digestNumber(status.gold), digestText(status.location), gmLine];
+}
+
+/** 按设备本地日期汇总调用次数、失败次数、Token。被顶替的那轮没有自己的请求，不算一次调用；还在生成的不算失败。 */
+export function apiUsageByDay(entries: any[]): Record<string, ApiUsageDay> {
+    const days: Record<string, ApiUsageDay> = {};
+    for (const entry of entries) {
+        if (!entry || entry.superseded || !Number.isFinite(entry.timestamp)) continue;
+        const day = days[getLocalDateKey(new Date(entry.timestamp))] ||= { calls: 0, failures: 0, tokens: 0 };
+        day.calls += 1;
+        if ((!entry.ok || entry.outputLimit) && !entry.pending) day.failures += 1;
+        day.tokens += digestNumber(entry.totalTokens);
+    }
+    return days;
+}
 
 export interface ScheduledMessage {
     id: string;
@@ -103,7 +235,7 @@ export interface ScheduledMessage {
 
 // Built-in Presets
 const SULLY_CATEGORY_ID = 'cat_sully_exclusive';
-const SULLY_PRESET_EMOJIS = [
+export const SULLY_PRESET_EMOJIS = [
     { name: 'Sully晚安', url: 'https://cdn.jsdelivr.net/gh/qegj567-cloud/SullyOS-assets@main/bgm/SULLY/night.png', categoryId: SULLY_CATEGORY_ID },
     { name: 'Sully无语', url: 'https://cdn.jsdelivr.net/gh/qegj567-cloud/SullyOS-assets@main/bgm/SULLY/w.png', categoryId: SULLY_CATEGORY_ID },
     { name: 'Sully偷看', url: 'https://cdn.jsdelivr.net/gh/qegj567-cloud/SullyOS-assets@main/bgm/SULLY/see.png', categoryId: SULLY_CATEGORY_ID },
@@ -120,10 +252,20 @@ const SULLY_PRESET_EMOJIS = [
 // (含 Service Worker 的 dedupe / inbox 库) 可能跟着开不了或被强关, 推送消息因此确认超时。
 // 改成复用同一条连接, 并在连接被外部失效 (另一 tab 升级版本 / 浏览器强制关闭) 时
 // 清掉缓存, 下次 openDB 自动重开 —— 一处改, 全部 ~165 个调用点受益。
-let dbPromise: Promise<IDBDatabase> | null = null;
+/**
+ * 召回结果与门牌只对算出它们的那一次请求有效，进出数据库都剥掉。
+ * 很多 App 直接在共享的角色对象上跑召回，随后的任意一次保存会把这份结果写进库，
+ * 下次加载后别的入口（含主动消息打包）会把几周前、别处话题的召回当成当前记忆。
+ * 读的时候也剥，是为了让库里已经存下的旧值一并作废。
+ */
+const withoutRuntimeRecall = <T extends CharacterProfile | undefined>(character: T): T => {
+    if (!character || (!('memoryPalaceInjection' in character) && !('roomPlatesInjection' in character))) return character;
+    const { memoryPalaceInjection: _recall, roomPlatesInjection: _plates, ...rest } = character;
+    return rest as T;
+};
 
 /** 和新消息同事务失效镜像，防止后台把刚清掉的旧水位重新恢复。 */
-function clearStaleMemoryMirror(transaction: IDBTransaction, charId: string, newId: number): void {
+export function clearStaleMemoryMirror(transaction: IDBTransaction, charId: string, newId: number): void {
     const assets = transaction.objectStore(STORE_ASSETS);
     const key = `mp_hwm_v1_${charId}`;
     const request = assets.get(key);
@@ -134,10 +276,30 @@ function clearStaleMemoryMirror(transaction: IDBTransaction, charId: string, new
     };
 }
 
-export const openDB = (): Promise<IDBDatabase> => {
+/** 一个自定义 App 在 custom_app_data 里的那一段。数组键排在字符串之后，所以 [appId, []] 是这一段的上界。 */
+export const customAppDataRange = (appId: string) => IDBKeyRange.bound([appId], [appId, []]);
+
+const requestResult = <T,>(request: IDBRequest<T>) => new Promise<T>((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+});
+
+/** 写事务提交后才 resolve：只等请求成功的话，调用方紧接着读可能还读到旧值，事务中止也发现不了。 */
+const transactionDone = (tx: IDBTransaction, label: string) => new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error(`${label} aborted`));
+});
+
+/** watchLoss：只有本页所在空间的主库参与「被清空重建」的识别，跨空间打开别人的库不算。 */
+function makeSpaceOpener(DB_NAME: string, watchLoss: boolean) {
+ let dbPromise: Promise<IDBDatabase> | null = null;
+ const open = (): Promise<IDBDatabase> => {
   if (dbPromise) return dbPromise;
 
   const promise = new Promise<IDBDatabase>((resolve, reject) => {
+    const diagnosticRequest = beginDatabaseOpen(DB_VERSION);
+    const openVersions = { requestedVersion: DB_VERSION, requestId: diagnosticRequest };
     const request = indexedDB.open(DB_NAME, DB_VERSION);
     // onblocked 不是终态: 它先 reject, 但底层 open request 还活着, 等占用方关闭后仍会
     // 触发 onsuccess。用 settled 标记 promise 已 settle, 让那条迟到的连接被 close 掉而
@@ -145,8 +307,15 @@ export const openDB = (): Promise<IDBDatabase> => {
     // 清缓存一律先比对 dbPromise === promise: onclose/onerror 等都是异步回调, 期间若已
     // 重开并缓存了新 promise, 陈旧连接的回调不能误清新单例 (否则又凭空多开一条连接)。
     let settled = false;
+    const openTimer = setTimeout(() => {
+        recordDatabaseOpen('open-timeout', openVersions);
+        settled = true;
+        if (dbPromise === promise) dbPromise = null;
+        reject(new Error('本地数据库连接超时，请关闭其他糯米机页面后重试；无需清理数据'));
+    }, 20_000);
 
     request.onerror = () => {
+        if (settled) return;
         const err = request.error;
         // 版本回退兜底: 浏览器里已存在「比当前 build 的 DB_VERSION 更高」的版本时
         // (用户先跑过更新的 build / 另一个 tab 升过级 / SW 缓存了更新的 bundle),
@@ -156,28 +325,42 @@ export const openDB = (): Promise<IDBDatabase> => {
         // 只是当前 schema 的超集, 不带版本号打开就能连到现有版本、读写完全兼容,
         // 不需要也不能降级建表。所以这里回退到「不带版本号 open」一次而不是报死。
         if (err?.name === 'VersionError') {
+            recordDatabaseOpen('versionless-fallback', openVersions, err);
             console.warn('[DB] open VersionError —— 现有版本高于当前 build, 回退到不带版本号打开');
-            settled = true; // 原 request 已终结 (VersionError 后不会再 onsuccess), 标记以防迟到回调
+            // Keep the timeout active until the versionless request settles.
+            // 原 request 已终结 (VersionError 后不会再 onsuccess)，由 fallback 负责结算。
             const fb = indexedDB.open(DB_NAME); // 不带版本号 = 连到现有(更高)版本, 不触发 upgrade
             fb.onsuccess = () => {
                 const db = fb.result;
+                if (settled) { db.close(); return; }
+                clearTimeout(openTimer);
+                associateDatabaseOpen(db, diagnosticRequest, DB_VERSION);
+                recordDatabaseOpen('open-ready', { ...openVersions, actualVersion: db.version });
                 // 与正常路径一致地挂上失效自愈回调 (另一 tab 升级 / 浏览器强关连接)。
                 db.onversionchange = () => {
+                    recordDatabaseOpen('version-change', { ...openVersions, actualVersion: db.version });
                     db.close();
                     if (dbPromise === promise) dbPromise = null;
                 };
                 db.onclose = () => {
+                    recordDatabaseOpen('connection-closed', { ...openVersions, actualVersion: db.version });
                     if (dbPromise === promise) dbPromise = null;
                 };
                 resolve(db);
             };
             fb.onerror = () => {
+                if (settled) return;
+                clearTimeout(openTimer);
+                recordDatabaseOpen('open-error', openVersions, fb.error);
+                settled = true;
                 console.error("DB Open Error (versionless fallback):", fb.error);
                 if (dbPromise === promise) dbPromise = null;
                 reject(fb.error);
             };
             return;
         }
+        clearTimeout(openTimer);
+        recordDatabaseOpen('open-error', openVersions, err);
         console.error("DB Open Error:", err);
         if (dbPromise === promise) dbPromise = null; // 打开失败别把 rejected promise 缓存住
         settled = true;
@@ -185,6 +368,7 @@ export const openDB = (): Promise<IDBDatabase> => {
     };
 
     request.onsuccess = () => {
+        clearTimeout(openTimer);
         const db = request.result;
         // 已经 reject 过 (onblocked / onerror): 这条迟到的连接没人接收, 直接 close,
         // 否则它开着会 block 后续的版本升级 / deleteDatabase。
@@ -192,9 +376,12 @@ export const openDB = (): Promise<IDBDatabase> => {
             try { db.close(); } catch { /* ignore */ }
             return;
         }
+        associateDatabaseOpen(db, diagnosticRequest, DB_VERSION);
+        recordDatabaseOpen('open-ready', { ...openVersions, actualVersion: db.version });
         // 另一个 tab 触发版本升级时必须主动 close 让位, 否则对方 open 会被 block;
         // 顺手清缓存, 下次 openDB 重开到新版本。
         db.onversionchange = () => {
+            recordDatabaseOpen('version-change', { ...openVersions, actualVersion: db.version });
             db.close();
             if (dbPromise === promise) dbPromise = null;
         };
@@ -209,12 +396,15 @@ export const openDB = (): Promise<IDBDatabase> => {
         // 的竞态会让 push 静默丢失 → 主线程超时, 所以那边 (worker/sw-keep-alive.ts 的
         // withInboxTx) 单独补了「InvalidStateError 清缓存重开一次」的事务级兜底。
         db.onclose = () => {
+            recordDatabaseOpen('connection-closed', { ...openVersions, actualVersion: db.version });
             if (dbPromise === promise) dbPromise = null;
         };
         resolve(db);
     };
 
     request.onblocked = () => {
+        clearTimeout(openTimer);
+        recordDatabaseOpen('open-blocked', openVersions);
         // 另一个 tab 仍持有旧版本连接, 升级被挡。清缓存 + reject, 别让调用方无限挂着;
         // 与 activeMsgStore / sw-keep-alive 的 openDB 一致, 对方 tab 关闭后下次调用可重试。
         console.warn('[DB] open blocked —— 另一个 tab 仍持有旧版本连接未关闭');
@@ -224,7 +414,21 @@ export const openDB = (): Promise<IDBDatabase> => {
     };
 
     request.onupgradeneeded = (event) => {
+      // A legitimate schema migration may be slow; never cancel it halfway.
+      clearTimeout(openTimer);
       const db = (event.target as IDBOpenDBRequest).result;
+      const upgradeVersions = { ...openVersions, fromVersion: event.oldVersion, actualVersion: db.version };
+      recordDatabaseOpen('upgrade-started', upgradeVersions);
+      // 主库从零建出来时，对一下它以前是否存在过（docs/backup-pipeline.md「主库被清空重建时的提示」）。
+      // dataLoss 是 Chromium 的非标准属性，整个网址只在清库后的第一次打开上出现一次，
+      // 常被别的库先拿走，所以以本机登记为准、它只作补充。
+      if (watchLoss && event.oldVersion === 0) {
+          const source = noteDatabaseCreated(DB_NAME, (event as IDBVersionChangeEvent & { dataLoss?: string }).dataLoss === 'total');
+          if (source) recordDatabaseOpen(source === 'reported' ? 'data-loss-reported' : 'data-loss', upgradeVersions);
+      }
+      const upgradeTransaction = request.transaction!;
+      upgradeTransaction.addEventListener('complete', () => recordDatabaseOpen('upgrade-committed', upgradeVersions));
+      upgradeTransaction.addEventListener('abort', () => recordDatabaseOpen('upgrade-aborted', upgradeVersions, upgradeTransaction.error));
 
       const createStore = (name: string, options?: IDBObjectStoreParameters) => {
           if (!db.objectStoreNames.contains(name)) {
@@ -257,6 +461,20 @@ export const openDB = (): Promise<IDBDatabase> => {
               msgStore.createIndex('charId_type', ['charId', 'type'], { unique: false });
           }
       } catch (e) { console.log('charId_type index migration skipped', e); }
+
+      const messageStore = (event.target as IDBOpenDBRequest).transaction!.objectStore(STORE_MESSAGES);
+      if (!messageStore.indexNames.contains('charId_source')) {
+          messageStore.createIndex('charId_source', ['charId', 'metadata.source'], { unique: false });
+      }
+
+      if (!messageStore.indexNames.contains('charId_homeTurn')) {
+          messageStore.createIndex('charId_homeTurn', ['charId', 'metadata.homeTurnId'], { unique: false });
+      }
+
+      const deliveryStore = (event.target as IDBOpenDBRequest).transaction!.objectStore(STORE_MESSAGES);
+      if (!deliveryStore.indexNames.contains('charId_deliveryId')) {
+          deliveryStore.createIndex('charId_deliveryId', ['charId', 'metadata.deliveryId'], { unique: false });
+      }
 
       createStore(STORE_EMOJIS, { keyPath: 'name' });
       createStore(STORE_EMOJI_CATEGORIES, { keyPath: 'id' });
@@ -365,9 +583,20 @@ export const openDB = (): Promise<IDBDatabase> => {
       }
       createStore(STORE_MED_PLANS, { keyPath: 'id' });
       createStore(STORE_LIFE_SETTINGS, { keyPath: 'id' });
+      createStore(STORE_WORKOUT_ROUTINES, { keyPath: 'id' });
       createStore(STORE_STORY_THEATERS, { keyPath: 'id' });
       createStore(STORE_STORY_THEATER_PRESETS, { keyPath: 'id' });
       createStore(STORE_STORY_THEATER_MASKS, { keyPath: 'id' });
+      // v79: 自定义 App。数据表按复合主键存，按 App 取一段用 [appId] ~ [appId, []] 的键范围，不需要另建索引。
+      createStore(STORE_CUSTOM_APPS, { keyPath: 'id' });
+      createStore(STORE_CUSTOM_APP_DATA, { keyPath: ['appId', 'key'] });
+      // v80: 写入记录。同样只看「有没有」：表在、索引缺的库也补上。
+      if (!db.objectStoreNames.contains(STORE_CUSTOM_APP_WRITES)) {
+          db.createObjectStore(STORE_CUSTOM_APP_WRITES, { keyPath: 'id' }).createIndex('appId', 'appId', { unique: false });
+      } else {
+          const writesStore = upgradeTransaction.objectStore(STORE_CUSTOM_APP_WRITES);
+          if (!writesStore.indexNames.contains('appId')) writesStore.createIndex('appId', 'appId', { unique: false });
+      }
 
       createStore(STORE_HOTNEWS, { keyPath: 'id' });
 
@@ -466,14 +695,30 @@ export const openDB = (): Promise<IDBDatabase> => {
           let hwmCleared = 0;
           try {
               const toRemove: string[] = [];
-              for (let i = 0; i < localStorage.length; i++) {
-                  const key = localStorage.key(i);
+              const spaceId = DB_NAME === 'AetherOS_Data' ? DEFAULT_SPACE_ID : DB_NAME.slice('AetherOS_Data__'.length);
+              const storage = rawSpaceStorage ? createSpaceStorage(rawSpaceStorage, spaceId) : localStorage;
+              for (let i = 0; i < storage.length; i++) {
+                  const key = storage.key(i);
                   if (key && key.startsWith('mp_lastMsgId_')) toRemove.push(key);
               }
-              for (const key of toRemove) { localStorage.removeItem(key); hwmCleared++; }
+              for (const key of toRemove) { storage.removeItem(key); hwmCleared++; }
           } catch { /* ignore */ }
           console.log(`🗑️ [DB v48] 一次性清空完成：${cleared} 个 store，${hwmCleared} 个高水位（oldVersion=${oldVersion}）`);
       }
+
+      // v75：桌面组件的取数索引。在已有表上补建，老库升级时浏览器顺着已有记录建好；
+      // 取不出合法键的记录（没有 pinnedUntil、旧课程没有 widgetDigest）只是不进索引，不会让升级失败。
+      const ensureIndex = (storeName: string, indexName: string, keyPath: string | string[]) => {
+          const store = upgradeTransaction.objectStore(storeName);
+          if (!store.indexNames.contains(indexName)) store.createIndex(indexName, keyPath, { unique: false });
+      };
+      ensureIndex(STORE_TASKS, appointmentIndex, 'appointment.charId');
+      ensureIndex(STORE_ANNIVERSARIES, 'charId', 'charId');
+      ensureIndex(STORE_ANNIVERSARIES, appointmentIndex, 'appointment.charId');
+      ensureIndex(STORE_COURSES, WIDGET_DIGEST_INDEX, 'widgetDigest');
+      ensureIndex(STORE_GAMES, WIDGET_DIGEST_INDEX, 'widgetDigest');
+      ensureIndex(STORE_GUIDEBOOK, 'charId_lastPlayedAt', ['charId', 'lastPlayedAt']);
+      ensureIndex('memory_nodes', 'charId_pinnedUntil', ['charId', 'pinnedUntil']);
 
       // ─── Pixel Home（像素家园）stores ───────────────
       if (!db.objectStoreNames.contains('pixel_home_assets')) {
@@ -488,8 +733,20 @@ export const openDB = (): Promise<IDBDatabase> => {
   });
 
   dbPromise = promise;
+  // Notify the app guard even when a background caller catches the rejection.
+  void promise.then(() => { if (watchLoss) noteDatabaseOpened(DB_NAME); }, reportDatabaseFailure);
   return promise;
 };
+
+ return { open, close: async () => { if (dbPromise) { try { (await dbPromise).close(); } finally { dbPromise = null; } } } };
+}
+const spaceOpeners = new Map<string, ReturnType<typeof makeSpaceOpener>>();
+export function openSpaceDB(id: string): Promise<IDBDatabase> {
+ let opener = spaceOpeners.get(id);
+ if (!opener) { opener = makeSpaceOpener(spaceDatabaseName('AetherOS_Data', id), id === SESSION_SPACE_ID); spaceOpeners.set(id, opener); }
+ return opener.open();
+}
+export const openDB = () => { assertUserSpaceAvailable(SESSION_SPACE_ID); return openSpaceDB(SESSION_SPACE_ID); };
 
 /**
  * 家园关系条读时迁移：早期格式是无序对 {aId,bId}（双方共用一个数值），
@@ -512,57 +769,218 @@ const normalizeWorldRelationships = (world: WorldProfile): WorldProfile => {
     return { ...world, relationships: out };
 };
 
+const seededSafetySpaces = new Set<string>();
+function queueIdleSafetySeed(db: IDBDatabase, spaceId: string, characters: readonly CharacterProfile[]) {
+    if (!characters.length || seededSafetySpaces.has(spaceId)) return;
+    seededSafetySpaces.add(spaceId);
+    // 空闲回调可能晚于删除或覆盖导入，重新读取当前行；旧连接关闭后不重开已删除的库。
+    const run = () => {
+        void (async () => {
+            try {
+                const current = await new Promise<CharacterProfile[]>((resolve, reject) => {
+                    const req = db.transaction(STORE_CHARACTERS, 'readonly').objectStore(STORE_CHARACTERS).getAll();
+                    req.onsuccess = () => resolve(req.result || []);
+                    req.onerror = () => reject(req.error);
+                });
+                await seedMissingCharacterSafetySnapshots(spaceId, current);
+            } catch { /* 故障或已关闭的库不补基线 */ }
+        })();
+    };
+    if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+        window.requestIdleCallback(run, { timeout: 5000 });
+    } else {
+        setTimeout(run, 1500);
+    }
+}
+
+function writeHealedCharacterRow(db: IDBDatabase, character: CharacterProfile): Promise<void> {
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_CHARACTERS, 'readwrite');
+        tx.objectStore(STORE_CHARACTERS).put(character);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error || new Error('角色档案自愈写回失败'));
+    });
+}
+
+function readSingleCharacterIsolated(db: IDBDatabase, key: IDBValidKey): Promise<{ ok: true; value: CharacterProfile | undefined } | { ok: false; error: unknown }> {
+    return new Promise(resolve => {
+        try {
+            const tx = db.transaction(STORE_CHARACTERS, 'readonly');
+            const req = tx.objectStore(STORE_CHARACTERS).get(key);
+            req.onsuccess = () => resolve({ ok: true, value: req.result });
+            req.onerror = event => {
+                event.preventDefault();
+                resolve({ ok: false, error: req.error });
+            };
+            tx.onabort = () => resolve({ ok: false, error: tx.error || req.error });
+        } catch (error) {
+            resolve({ ok: false, error });
+        }
+    });
+}
+
+async function healAllCharactersOnReadFailure(db: IDBDatabase, spaceId: string, originalError: unknown): Promise<CharacterProfile[]> {
+    const keys = await new Promise<IDBValidKey[]>((resolve, reject) => {
+        const req = db.transaction(STORE_CHARACTERS, 'readonly').objectStore(STORE_CHARACTERS).getAllKeys();
+        req.onsuccess = () => resolve(req.result || []);
+        req.onerror = () => reject(req.error || originalError);
+    });
+    const characters: CharacterProfile[] = [];
+    let healedCount = 0;
+    for (const rawKey of keys) {
+        const single = await readSingleCharacterIsolated(db, rawKey);
+        if (single.ok) {
+            if (single.value) characters.push(withoutRuntimeRecall(single.value));
+            continue;
+        }
+        if (!isUnreadableRecordError(single.error)) throw single.error || originalError;
+        const recovered = await recoverCharacterFromSafetySnapshot(spaceId, String(rawKey));
+        if (!recovered) {
+            trackEvent('自动恢复损坏角色档案', { 结果: '无快照' });
+            throw single.error || originalError;
+        }
+        const cleaned = withoutRuntimeRecall(recovered);
+        await writeHealedCharacterRow(db, cleaned);
+        characters.push(cleaned);
+        healedCount++;
+    }
+    if (healedCount > 0) trackEvent('自动恢复损坏角色档案', { 结果: '成功' });
+    return characters;
+}
+
 export const DB = {
-  deleteDB: async (): Promise<void> => {
+  deleteDB: async (spaceId = SESSION_SPACE_ID): Promise<void> => {
       // 删库前先关掉单例连接, 否则这条还开着的连接会 block 掉 deleteDatabase。
-      if (dbPromise) {
-          try { (await dbPromise).close(); } catch { /* ignore */ }
-          dbPromise = null;
-      }
+      await spaceOpeners.get(spaceId)?.close();
+      spaceOpeners.delete(spaceId);
+      seededSafetySpaces.delete(spaceId);
+      await clearEmojiOriginals(spaceId);
+      await deleteSpaceSafetySnapshots(spaceId);
       return new Promise((resolve, reject) => {
-          const req = indexedDB.deleteDatabase(DB_NAME);
-          req.onsuccess = () => resolve();
+          const name = spaceDatabaseName('AetherOS_Data', spaceId);
+          const req = indexedDB.deleteDatabase(name);
+          // 应用自己删的库，之后从零重建不算数据丢失。
+          req.onsuccess = () => { forgetDatabase(name); resolve(); };
           req.onerror = () => reject(req.error);
-          req.onblocked = () => console.warn('Delete blocked');
+          req.onblocked = () => reject(new Error('请关闭其他 SullyOS 标签页后重试重置'));
       });
   },
 
   getCharacter: async (id: string): Promise<CharacterProfile | undefined> => {
     const db = await openDB();
-    return new Promise((resolve, reject) => {
-      const request = db.transaction(STORE_CHARACTERS, 'readonly').objectStore(STORE_CHARACTERS).get(id);
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error);
-    });
+    try {
+      return await new Promise<CharacterProfile | undefined>((resolve, reject) => {
+        const request = db.transaction(STORE_CHARACTERS, 'readonly').objectStore(STORE_CHARACTERS).get(id);
+        request.onsuccess = () => resolve(withoutRuntimeRecall(request.result));
+        request.onerror = () => reject(request.error);
+      });
+    } catch (error) {
+      if (!isUnreadableRecordError(error)) throw error;
+      const recovered = await recoverCharacterFromSafetySnapshot(SESSION_SPACE_ID, id);
+      if (!recovered) {
+        trackEvent('自动恢复损坏角色档案', { 结果: '无快照' });
+        throw error;
+      }
+      const cleaned = withoutRuntimeRecall(recovered);
+      await writeHealedCharacterRow(db, cleaned);
+      trackEvent('自动恢复损坏角色档案', { 结果: '成功' });
+      return cleaned;
+    }
   },
 
   getAllCharacters: async (): Promise<CharacterProfile[]> => {
     const db = await openDB();
-    return new Promise((resolve, reject) => {
-      const transaction = db.transaction(STORE_CHARACTERS, 'readonly');
-      const store = transaction.objectStore(STORE_CHARACTERS);
-      const request = store.getAll();
-      request.onsuccess = () => resolve(request.result || []);
-      request.onerror = () => reject(request.error);
-    });
+    try {
+      const characters = await new Promise<CharacterProfile[]>((resolve, reject) => {
+        const transaction = db.transaction(STORE_CHARACTERS, 'readonly');
+        const store = transaction.objectStore(STORE_CHARACTERS);
+        const request = store.getAll();
+        request.onsuccess = () => resolve((request.result || []).map(withoutRuntimeRecall));
+        request.onerror = () => reject(request.error);
+      });
+      queueIdleSafetySeed(db, SESSION_SPACE_ID, characters);
+      return characters;
+    } catch (error) {
+      if (!isUnreadableRecordError(error)) throw error;
+      const healed = await healAllCharactersOnReadFailure(db, SESSION_SPACE_ID, error);
+      queueIdleSafetySeed(db, SESSION_SPACE_ID, healed);
+      return healed;
+    }
   },
 
   saveCharacter: async (character: CharacterProfile): Promise<void> => {
     const db = await openDB();
-    // 等事务真正提交再 resolve —— 否则调用方 await 后立刻重读 DB 会拿到旧值 (情绪 buff 落库竞态根因).
-    return new Promise((resolve, reject) => {
-      const transaction = db.transaction(STORE_CHARACTERS, 'readwrite');
-      transaction.objectStore(STORE_CHARACTERS).put(character);
-      transaction.oncomplete = () => resolve();
-      transaction.onerror = () => reject(transaction.error);
-      transaction.onabort = () => reject(transaction.error || new Error('saveCharacter aborted'));
+    const cleaned = withoutRuntimeRecall(character);
+    await persistCharacterWithHomeMessages(db, cleaned, clearStaleMemoryMirror);
+    scheduleCharacterSafetySnapshot(SESSION_SPACE_ID, cleaned);
+  },
+
+  /** A remote generation can finish after the user has switched outfits. Read and patch the owning model in one transaction. */
+  saveLive2DAction: async (charId: string, assetId: string, action: CompanionCustomAction): Promise<void> => {
+    const db = await openDB();
+    let updated: CharacterProfile | undefined;
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_CHARACTERS, 'readwrite');
+      const store = tx.objectStore(STORE_CHARACTERS);
+      const request = store.get(charId);
+      request.onsuccess = () => {
+        const character: CharacterProfile | undefined = request.result;
+        if (!character) return;
+        const patch = saveCompanionCustomAction(character, assetId, action);
+        if (!patch.videoAvatar && !patch.videoAvatarWardrobe) return;
+        updated = { ...character, ...patch };
+        store.put(updated);
+      };
+      tx.oncomplete = () => updated ? resolve() : reject(new Error('角色或模型已移除，无法保存这个动作'));
+      tx.onerror = () => reject(tx.error || new Error('动作保存失败'));
+      tx.onabort = () => reject(tx.error || new Error('动作保存中断'));
     });
+    if (updated) scheduleCharacterSafetySnapshot(SESSION_SPACE_ID, withoutRuntimeRecall(updated));
+  },
+
+  /** An asynchronous evaluation updates only emotion fields, never its stale home/history snapshot. */
+  saveCharacterEmotion: async (charId: string, activeBuffs: CharacterProfile['activeBuffs'], buffInjection: string): Promise<void> => {
+    const db = await openDB();
+    let updated: CharacterProfile | undefined;
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_CHARACTERS, 'readwrite');
+      const store = tx.objectStore(STORE_CHARACTERS), get = store.get(charId);
+      get.onsuccess = () => {
+        if (get.result) {
+          updated = { ...get.result, activeBuffs, buffInjection };
+          store.put(updated);
+        }
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error('情绪保存失败'));
+    });
+    if (updated) scheduleCharacterSafetySnapshot(SESSION_SPACE_ID, withoutRuntimeRecall(updated));
+  },
+
+  ensureStoryTheaterTimestamps: async () => ensureStoryTimelineRepair(await openDB()),
+
+  ensureHomeContextMessages: async (charId: string): Promise<void> => {
+    const db = await openDB();
+    const migrated = await new Promise<boolean>((resolve, reject) => {
+      const request = db.transaction(STORE_CHARACTERS, 'readonly').objectStore(STORE_CHARACTERS).get(charId);
+      request.onsuccess = () => resolve(!request.result || request.result.homeContextBridgeVersion === 3);
+      request.onerror = () => reject(request.error);
+    });
+    if (!migrated) await persistCharacterWithHomeMessages(db, charId, clearStaleMemoryMirror);
   },
 
   deleteCharacter: async (id: string): Promise<void> => {
     const db = await openDB();
-    const transaction = db.transaction(STORE_CHARACTERS, 'readwrite');
-    transaction.objectStore(STORE_CHARACTERS).delete(id);
+    await new Promise<void>((resolve, reject) => {
+      const transaction = db.transaction(STORE_CHARACTERS, 'readwrite');
+      transaction.objectStore(STORE_CHARACTERS).delete(id);
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error);
+      transaction.onabort = () => reject(transaction.error || new Error('角色删除失败'));
+    });
+    await deleteCharacterSafetySnapshots(SESSION_SPACE_ID, id);
   },
 
   // ---- 角色分组（神经链接"文件夹"，与群聊 groups 无关）----
@@ -609,15 +1027,25 @@ export const DB = {
    * @param includeProcessed 是否包含已被记忆宫殿处理的消息（默认 false，即自动过滤）。
    *                         记忆归档、批量总结等需要完整历史的场景应传 true。
    */
-  getMessagesByCharId: async (charId: string, includeProcessed: boolean = false): Promise<Message[]> => {
+  getMessagesByCharId: async (charId: string, includeProcessed: boolean = false, sealHomeActions: boolean = false): Promise<Message[]> => {
     const db = await openDB();
+    await ensureStoryTimelineRepair(db);
     return new Promise((resolve, reject) => {
-      const transaction = db.transaction(STORE_MESSAGES, 'readonly');
+      const transaction = db.transaction(STORE_MESSAGES, sealHomeActions ? 'readwrite' : 'readonly');
       const store = transaction.objectStore(STORE_MESSAGES);
       const index = store.index('charId');
       const request = index.getAll(IDBKeyRange.only(charId));
+      let snapshot: Message[] = [];
       request.onsuccess = () => {
           let results = (request.result || []).filter((m: Message) => !m.groupId);
+          // A one-shot archive includes the tail. Freeze its home action segments
+          // in the same transaction as the snapshot, before any LLM/network wait.
+          if (sealHomeActions) for (const message of results) {
+              if (message.metadata?.source === 'home' && message.metadata?.homeContextKind === 'actions' && !message.metadata.homeContextSealed) {
+                  message.metadata = { ...message.metadata, homeContextSealed: true };
+                  store.put(message);
+              }
+          }
           // 记忆宫殿：过滤已处理的消息（高水位标记之前的），用向量记忆替代
           if (!includeProcessed) {
               try {
@@ -627,9 +1055,41 @@ export const DB = {
                   }
               } catch {}
           }
-          resolve(results);
+          snapshot = results;
       };
       request.onerror = () => reject(request.error);
+      transaction.oncomplete = () => resolve(snapshot);
+      transaction.onerror = () => reject(transaction.error);
+      transaction.onabort = () => reject(transaction.error || new Error('聊天历史快照未能完成'));
+    });
+  },
+
+  /** 补收去重覆盖完整私聊历史（含已归档部分），只收集本次需要核对的消息 ID。 */
+  findPersistedActiveMessageIds: async (charId: string, messageIds: string[]): Promise<Set<string>> => {
+    const remaining = new Set(messageIds.filter(Boolean));
+    const found = new Set<string>();
+    if (remaining.size === 0) return found;
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const transaction = db.transaction([STORE_MESSAGES, STORE_ASSETS], 'readonly');
+      for (const id of remaining) {
+        const receipt = transaction.objectStore(STORE_ASSETS).getKey(calibratedDeliveryKey(charId, id));
+        receipt.onsuccess = () => { if (receipt.result !== undefined) { remaining.delete(id); found.add(id); } };
+      }
+      const request = transaction.objectStore(STORE_MESSAGES).index('charId')
+        .openCursor(IDBKeyRange.only(charId), 'prev');
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor) return;
+        const message = cursor.value as Message;
+        const id = message.metadata?.activeMsg2?.messageId;
+        if (!message.groupId && remaining.delete(id)) found.add(id);
+        if (remaining.size > 0) cursor.continue();
+      };
+      request.onerror = () => reject(request.error);
+      transaction.oncomplete = () => resolve(found);
+      transaction.onerror = () => reject(transaction.error);
+      transaction.onabort = () => reject(transaction.error || new Error('补收历史核对未能完成'));
     });
   },
 
@@ -648,9 +1108,73 @@ export const DB = {
     });
   },
 
-  // Performance: Load only the most recent N messages for a character
-  getRecentMessagesByCharId: async (charId: string, limit: number, includeProcessed: boolean = false): Promise<Message[]> => {
+  /**
+   * 消息表某个索引下有多少条，同样只走 count()，不读行。
+   * 不给 key 数的是索引里的全部：没有该字段的消息不进索引，所以 groupId 索引的总数就是群消息数。
+   */
+  countMessagesByIndex: async (indexName: string, key?: IDBValidKey): Promise<number> => {
     const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const transaction = db.transaction(STORE_MESSAGES, 'readonly');
+      const index = transaction.objectStore(STORE_MESSAGES).index(indexName);
+      const request = key === undefined ? index.count() : index.count(IDBKeyRange.only(key));
+      request.onsuccess = () => resolve(request.result || 0);
+      request.onerror = () => reject(request.error);
+    });
+  },
+
+  /**
+   * 消息表按主键每 size 个编号一段，给出每段现有行数和最大编号，只走主键、不读行。
+   * 使用统计（utils/usageStats.ts）拿它判断哪一段变过。游标落进一段后直接跳到下一段开头，
+   * 编号中间的大片空洞不会逐段空转。表不存在时按空处理。
+   */
+  getMessageSegmentFingerprints: async (size: number): Promise<{ segment: number; count: number; maxId: number }[]> => {
+    const db = await openDB();
+    if (!db.objectStoreNames.contains(STORE_MESSAGES)) return [];
+    return new Promise((resolve, reject) => {
+      const transaction = db.transaction(STORE_MESSAGES, 'readonly');
+      const store = transaction.objectStore(STORE_MESSAGES);
+      const segments: { segment: number; count: number; maxId: number }[] = [];
+      const cursorRequest = store.openKeyCursor();
+      cursorRequest.onsuccess = () => {
+        const cursor = cursorRequest.result;
+        // 数字键排在字符串键前面，遇到非数字键就到头了
+        if (!cursor || typeof cursor.key !== 'number') return;
+        const segment = Math.floor(cursor.key / size);
+        const range = IDBKeyRange.bound(segment * size, (segment + 1) * size, false, true);
+        const entry = { segment, count: 0, maxId: cursor.key };
+        segments.push(entry);
+        const countRequest = store.count(range);
+        countRequest.onsuccess = () => { entry.count = countRequest.result || 0; };
+        const lastRequest = store.openKeyCursor(range, 'prev');
+        lastRequest.onsuccess = () => { if (lastRequest.result) entry.maxId = lastRequest.result.key as number; };
+        cursor.continue((segment + 1) * size);
+      };
+      transaction.oncomplete = () => resolve(segments);
+      transaction.onerror = () => reject(transaction.error);
+      transaction.onabort = () => reject(transaction.error || new Error('getMessageSegmentFingerprints aborted'));
+    });
+  },
+
+  /**
+   * 按主键读一页消息：编号大于 afterId、小于 beforeId，最多 limit 条，升序。
+   * 不看记忆水位线，表里有的都读出来。表不存在时返回空页。
+   */
+  getMessagesInIdRange: async (afterId: number, beforeId: number, limit: number): Promise<Message[]> => {
+    const db = await openDB();
+    if (!db.objectStoreNames.contains(STORE_MESSAGES)) return [];
+    return new Promise((resolve, reject) => {
+      const transaction = db.transaction(STORE_MESSAGES, 'readonly');
+      const request = transaction.objectStore(STORE_MESSAGES).getAll(IDBKeyRange.bound(afterId, beforeId, true, true), limit);
+      request.onsuccess = () => resolve(request.result || []);
+      request.onerror = () => reject(request.error);
+    });
+  },
+
+  // Performance: Load only the most recent N messages for a character
+  getRecentMessagesByCharId: async (charId: string, limit: number, includeProcessed: boolean = false, beforeId?: number): Promise<Message[]> => {
+    const db = await openDB();
+    await ensureStoryTimelineRepair(db);
     const hwm = includeProcessed ? 0 : (() => {
         try { return parseInt(localStorage.getItem(`mp_lastMsgId_${charId}`) || '0', 10) || 0; } catch { return 0; }
     })();
@@ -662,7 +1186,15 @@ export const DB = {
       const cursorReq = index.openCursor(IDBKeyRange.only(charId), 'prev');
       cursorReq.onsuccess = () => {
           const cursor = cursorReq.result;
-          if (cursor && collected.length < limit) {
+          if (cursor && beforeId !== undefined && Number(cursor.primaryKey) >= beforeId) {
+              if (Number(cursor.primaryKey) > beforeId) cursor.continuePrimaryKey(charId, beforeId);
+              else cursor.continue();
+              return;
+          }
+          // Duplicate charId index keys are ordered by primary message ID. Once the reverse
+          // cursor reaches the archive boundary, every remaining row is archived too. Do not
+          // scan years of history just because the unarchived tail contains fewer than limit.
+          if (cursor && collected.length < limit && (includeProcessed || Number(cursor.primaryKey) > hwm)) {
               const m = cursor.value as Message;
               if (!m.groupId && (includeProcessed || m.id > hwm)) collected.push(m);
               cursor.continue();
@@ -676,7 +1208,7 @@ export const DB = {
 
   // DateApp 等按来源展示的轻量历史读取：用 charId 索引倒序扫，只收集目标 source 的最近 N 条。
   // 这样不会为了渲染见面阅读模式，把该角色全量聊天（含图片/base64消息）一次性 getAll 进内存。
-  getRecentMessagesByCharIdAndSource: async (charId: string, source: string, limit: number): Promise<Message[]> => {
+  getRecentMessagesByCharIdAndSource: async (charId: string, source: string, limit: number, beforeId?: number): Promise<Message[]> => {
     const db = await openDB();
     return new Promise((resolve, reject) => {
       const transaction = db.transaction(STORE_MESSAGES, 'readonly');
@@ -687,6 +1219,13 @@ export const DB = {
       cursorReq.onsuccess = () => {
           const cursor = cursorReq.result;
           if (cursor && collected.length < limit) {
+              // Index duplicates are ordered by message primary key. Seek straight to
+              // the page boundary instead of deserializing every newer message again.
+              if (beforeId !== undefined && Number(cursor.primaryKey) >= beforeId) {
+                  if (Number(cursor.primaryKey) > beforeId) cursor.continuePrimaryKey(charId, beforeId);
+                  else cursor.continue();
+                  return;
+              }
               const m = cursor.value as Message;
               if (!m.groupId && m.metadata?.source === source) collected.push(m);
               cursor.continue();
@@ -706,37 +1245,62 @@ export const DB = {
   //
   // 性能：走 [charId, type] 复合索引直取 vr_card，成本只跟该角色 vr_card 条数相关，
   // 跟总消息量无关——上万条聊天的用户也不会把整段历史读进内存。
-  getVRCardsByCharId: async (charId: string): Promise<Message[]> => {
+  getVRCardsByCharId: async (charId: string, limit?: number, accept: (message: Message) => boolean = () => true): Promise<Message[]> => {
+    const db = await openDB();
+    const indexed = db.transaction(STORE_MESSAGES, 'readonly').objectStore(STORE_MESSAGES).indexNames.contains('charId_type');
+    return readLocalCursor<Message>(db, STORE_MESSAGES, {
+      index: indexed ? 'charId_type' : 'charId',
+      query: IDBKeyRange.only(indexed ? [charId, 'vr_card'] : charId),
+      direction: limit === undefined && indexed ? 'next' : 'prev',
+      limit: limit ?? (indexed ? undefined : 80),
+      accept: m => !m.groupId && m.type === 'vr_card' && m.metadata?.vrCard && accept(m),
+    });
+  },
+
+  getCompanionMessages: async (charId: string, sessionId?: string): Promise<Message[]> => {
+    const db = await openDB();
+    const indexed = db.transaction(STORE_MESSAGES).objectStore(STORE_MESSAGES).indexNames.contains('charId_deliveryId');
+    return readLocalCursor<Message>(db, STORE_MESSAGES, {
+      index: indexed ? 'charId_deliveryId' : 'charId',
+      query: indexed ? IDBKeyRange.bound([charId, sessionId ? 'companion:' + sessionId + ':' : 'companion:'],
+        [charId, sessionId ? 'companion:' + sessionId + ';' : 'companion;'], false, true) : IDBKeyRange.only(charId),
+      accept: m => !m.groupId && m.metadata?.source === 'companion' && typeof m.metadata.companionSessionId === 'string'
+        && (!sessionId || m.metadata.companionSessionId === sessionId),
+      map: m => sessionId ? m : { ...m, content: m.content.slice(0, 64) },
+    });
+  },
+
+  /** Legacy market deduplication only needs IDs, never retain every card body. */
+  getVRMarketEventIds: async (charId: string): Promise<string[]> => {
+    const db = await openDB();
+    const indexed = db.transaction(STORE_MESSAGES, 'readonly').objectStore(STORE_MESSAGES).indexNames.contains('charId_type');
+    return readLocalCursor<string>(db, STORE_MESSAGES, {
+      index: indexed ? 'charId_type' : 'charId',
+      query: IDBKeyRange.only(indexed ? [charId, 'vr_card'] : charId),
+      accept: m => !m.groupId && m.type === 'vr_card' && m.metadata?.vrCard && typeof m.metadata.marketEventId === 'string',
+      map: m => m.metadata.marketEventId,
+    });
+  },
+
+  // UI 的可见性判断只需要 ID；游标逐条丢弃正文，避免把图片和全量聊天留在内存。
+  getPrivateMessageRefs: async (charId: string, limit: number, afterId = 0): Promise<Pick<Message, 'id' | 'groupId'>[]> => {
     const db = await openDB();
     return new Promise((resolve, reject) => {
-      const transaction = db.transaction(STORE_MESSAGES, 'readonly');
-      const store = transaction.objectStore(STORE_MESSAGES);
-      if (store.indexNames.contains('charId_type')) {
-          const idx = store.index('charId_type');
-          const req = idx.getAll(IDBKeyRange.only([charId, 'vr_card']));
-          req.onsuccess = () => {
-              const results = (req.result || []).filter((m: Message) => !m.groupId && (m as any).metadata?.vrCard);
-              resolve(results);
-          };
-          req.onerror = () => reject(req.error);
+      const tx = db.transaction(STORE_MESSAGES, 'readonly');
+      const refs: Pick<Message, 'id' | 'groupId'>[] = [];
+      const req = tx.objectStore(STORE_MESSAGES).index('charId').openCursor(IDBKeyRange.only(charId), 'prev');
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor || Number(cursor.primaryKey) <= afterId || refs.length >= limit) {
+          resolve(refs.reverse());
           return;
-      }
-      // 兜底：复合索引尚未建好的极少数情况（如升级事务还没跑完），用倒序游标扫，
-      // 凑够 80 条 vr_card 即停——避免 getAll 整段历史。
-      const index = store.index('charId');
-      const collected: Message[] = [];
-      const cursorReq = index.openCursor(IDBKeyRange.only(charId), 'prev');
-      cursorReq.onsuccess = () => {
-          const cursor = cursorReq.result;
-          if (cursor && collected.length < 80) {
-              const m = cursor.value as Message;
-              if (!m.groupId && m.type === 'vr_card' && (m as any).metadata?.vrCard) collected.push(m);
-              cursor.continue();
-          } else {
-              resolve(collected);
-          }
+        }
+        const message = cursor.value as Message;
+        if (!message.groupId) refs.push({ id: message.id });
+        cursor.continue();
       };
-      cursorReq.onerror = () => reject(cursorReq.error);
+      req.onerror = () => reject(req.error);
+      tx.onabort = () => reject(tx.error || new Error('消息读取中断'));
     });
   },
 
@@ -773,6 +1337,7 @@ export const DB = {
   // Get all messages for a character from a given message ID onward (for hideBeforeMessageId)
   getMessagesFromId: async (charId: string, fromId: number): Promise<{ messages: Message[], totalCount: number }> => {
     const db = await openDB();
+    await ensureStoryTimelineRepair(db);
     return new Promise((resolve, reject) => {
       const transaction = db.transaction(STORE_MESSAGES, 'readonly');
       const store = transaction.objectStore(STORE_MESSAGES);
@@ -795,7 +1360,114 @@ export const DB = {
     });
   },
 
-  saveMessage: async (msg: Omit<Message, 'id' | 'timestamp'> & { timestamp?: number }): Promise<number> => {
+  savePhoneGeneration: async (charId: string, generation: PhoneGeneration, appName: string): Promise<void> => {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(['characters', STORE_MESSAGES, STORE_ASSETS], 'readwrite');
+      const characters = tx.objectStore('characters'), messages = tx.objectStore(STORE_MESSAGES);
+      const read = characters.get(charId);
+      let failure: unknown, committed: PhoneGeneration, firstId = Infinity;
+      read.onsuccess = () => {
+        try {
+          const character = read.result as CharacterProfile | undefined;
+          if (!character) throw new Error('角色已不存在，本次生成未保存');
+          const existingIds = new Set(character.phoneState?.records?.map(record => record.id));
+          committed = { ...generation, records: generation.records.filter(record => !existingIds.has(record.id)).map(record => ({ ...record })) };
+          const persist = () => characters.put({ ...character, phoneState: mergePhoneGeneration(character.phoneState, committed) });
+          if (character.phoneState?.sendToChat === false || !committed.records.length) { persist(); return; }
+          let remaining = committed.records.length;
+          for (const record of committed.records) {
+            const card = buildPhoneEvidenceChatCard(record, appName);
+            const add = messages.add({ charId, role: 'assistant', type: 'phone_card', content: card.content, metadata: card.metadata, timestamp: record.timestamp });
+            add.onsuccess = () => {
+              try {
+                record.systemMessageId = add.result as number;
+                firstId = Math.min(firstId, record.systemMessageId);
+                clearStaleMemoryMirror(tx, charId, record.systemMessageId);
+                if (--remaining === 0) persist();
+              } catch (error) { failure = error; tx.abort(); }
+            };
+          }
+        } catch (error) { failure = error; tx.abort(); }
+      };
+      tx.oncomplete = () => {
+        try {
+          const key = `mp_lastMsgId_${charId}`;
+          if (Number(localStorage.getItem(key)) >= firstId) localStorage.removeItem(key);
+        } catch { /* Durable data is already committed. */ }
+        if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(PHONE_GENERATION_COMMITTED, { detail: { charId, generation: committed } }));
+        resolve();
+      };
+      tx.onerror = () => reject(failure || tx.error);
+      tx.onabort = () => reject(failure || tx.error || new Error('手机记录未保存，请重试'));
+    });
+  },
+
+  /** 记录仍在但私聊卡片已删时可补发；查重、卡片、关联编号在一个事务中提交。 */
+  syncPhoneEvidenceToChat: async (charId: string, recordId: string, appName: string): Promise<{ messageId: number; inserted: boolean }> => {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(['characters', STORE_MESSAGES, STORE_ASSETS], 'readwrite');
+      const characters = tx.objectStore('characters'), messages = tx.objectStore(STORE_MESSAGES);
+      let result: { messageId: number; inserted: boolean }, failure: unknown;
+      const fail = (error: unknown) => { failure = error; tx.abort(); };
+      const read = characters.get(charId);
+      read.onsuccess = () => {
+        const character = read.result as CharacterProfile | undefined;
+        const record = character?.phoneState?.records?.find(item => item.id === recordId);
+        if (!character || !record) { fail(new Error('角色或这条手机记录已不存在，无法同步')); return; }
+        const deliveryId = phoneEvidenceDeliveryId(record.id);
+        const isLinkedCard = (message?: Message) => message && message.charId === charId && !message.groupId
+          && message.type === 'phone_card' && (!message.metadata?.deliveryId || message.metadata.deliveryId === deliveryId);
+        const link = (messageId: number, inserted: boolean) => {
+          try {
+            result = { messageId, inserted };
+            if (record.systemMessageId !== messageId) characters.put(applyPhoneEvidenceChatLink(character, { charId, recordId, messageId }));
+            if (inserted) clearStaleMemoryMirror(tx, charId, messageId);
+          } catch (error) { fail(error); }
+        };
+        const findOrCreate = () => {
+          const indexed = messages.indexNames.contains('charId_deliveryId');
+          const cursor = messages.index(indexed ? 'charId_deliveryId' : 'charId').openCursor(IDBKeyRange.only(indexed ? [charId, deliveryId] : charId));
+          cursor.onsuccess = () => {
+            const row = cursor.result;
+            if (row) {
+              if (row.value.metadata?.deliveryId === deliveryId && isLinkedCard(row.value)) { link(row.value.id, false); return; }
+              row.continue(); return;
+            }
+            try {
+              const card = buildPhoneEvidenceChatCard(record, appName);
+              const add = messages.add({ charId, role: 'assistant', type: 'phone_card', ...card,
+                // 补的是原记录，不把发生时间改成补发时刻。
+                timestamp: Number.isFinite(record.timestamp) && record.timestamp > 0 ? record.timestamp : Date.now() });
+              add.onsuccess = () => link(add.result as number, true);
+            } catch (error) { fail(error); }
+          };
+        };
+        if (record.systemMessageId) {
+          const previous = messages.get(record.systemMessageId);
+          previous.onsuccess = () => {
+            if (isLinkedCard(previous.result)) link(previous.result.id, false);
+            else findOrCreate();
+          };
+        } else findOrCreate();
+      };
+      tx.oncomplete = () => {
+        if (result.inserted) {
+          try {
+            const key = `mp_lastMsgId_${charId}`;
+            if (Number(localStorage.getItem(key)) >= result.messageId) localStorage.removeItem(key);
+          } catch { /* Durable data is already committed. */ }
+        }
+        if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(PHONE_EVIDENCE_SYNCED, { detail: { charId, recordId, messageId: result.messageId } }));
+        resolve(result);
+      };
+      tx.onerror = () => reject(failure || tx.error);
+      tx.onabort = () => reject(failure || tx.error || new Error('同步失败，请重试'));
+    });
+  },
+
+  saveMessage: async (msg: Omit<Message, 'id' | 'timestamp'> & { timestamp?: number }, voice?: StoredMessageVoice): Promise<number> => {
     const db = await openDB();
     return new Promise((resolve, reject) => {
         const transaction = db.transaction([STORE_MESSAGES, STORE_ASSETS], 'readwrite');
@@ -803,10 +1475,15 @@ export const DB = {
         const timestamp = typeof msg.timestamp === 'number' ? msg.timestamp : Date.now();
         const { timestamp: _ignored, ...payload } = msg;
         const request = store.add({ ...payload, timestamp });
-        request.onsuccess = () => clearStaleMemoryMirror(transaction, msg.charId, request.result as number);
+        request.onsuccess = () => {
+            const id = request.result as number;
+            clearStaleMemoryMirror(transaction, msg.charId, id);
+            if (voice) putMessageVoice(transaction.objectStore(STORE_ASSETS), id, voice);
+        };
         // request 成功后事务仍可能回滚。主动消息通知和定时任务销账都必须等提交。
         transaction.oncomplete = () => {
             const newId = request.result as number;
+            if (msg.metadata?.source === 'story_theater_memory' && msg.metadata.theaterTimestampVersion !== 1) invalidateStoryTimelineRepair(db);
             // 水位线自愈：新消息的自增 id 必然大于既有一切消息 id，也就必然大于水位线
             // （水位线本身是某条旧消息的 id）。出现 newId ≤ 水位线，说明水位与消息
             // ID 序列不一致（例如清库/恢复后的残留）。镜像已在同事务内清理，提交后
@@ -835,7 +1512,10 @@ export const DB = {
       const store = tx.objectStore(STORE_MESSAGES);
       let savedId = 0;
       let inserted = false;
-      const cursorRequest = store.index('charId').openCursor(IDBKeyRange.only(msg.charId), 'prev');
+      const indexed = store.indexNames.contains('charId_deliveryId');
+      const cursorRequest = store.index(indexed ? 'charId_deliveryId' : 'charId').openCursor(
+        IDBKeyRange.only(indexed ? [msg.charId, deliveryId] : msg.charId), 'prev',
+      );
       cursorRequest.onsuccess = () => {
         const cursor = cursorRequest.result;
         if (cursor) {
@@ -866,7 +1546,7 @@ export const DB = {
 
   updateMessage: async (id: number, content: string): Promise<void> => {
     const db = await openDB();
-    const transaction = db.transaction(STORE_MESSAGES, 'readwrite');
+    const transaction = db.transaction([STORE_MESSAGES, STORE_ASSETS], 'readwrite');
     const store = transaction.objectStore(STORE_MESSAGES);
     
     // 同 saveAsset：等事务落盘再 resolve。put 发完就 resolve 的话，配额不足
@@ -876,6 +1556,7 @@ export const DB = {
         req.onsuccess = () => {
             const data = req.result as Message;
             if (data) {
+                if (data.content !== content) deleteMessageVoice(transaction.objectStore(STORE_ASSETS), id);
                 data.content = content;
                 store.put(data);
             } else {
@@ -884,7 +1565,7 @@ export const DB = {
         };
         req.onerror = () => reject(req.error);
         transaction.oncomplete = () => resolve();
-        transaction.onerror = () => reject(transaction.error);
+        // 不挂 onerror：事务里的子请求报错时 transaction.error 还是 null，等 onabort 拿到真正的原因再 reject。
         transaction.onabort = () => reject(transaction.error || new Error('updateMessage transaction aborted'));
     });
   },
@@ -943,16 +1624,7 @@ export const DB = {
   },
 
   deleteMessage: async (id: number): Promise<void> => {
-    const { preserveContentFavoritesBeforeMessageDeletion } = await import('./contentFavorites');
-    await preserveContentFavoritesBeforeMessageDeletion({ ids: [id] });
-    const db = await openDB();
-    return new Promise((resolve, reject) => {
-      const transaction = db.transaction(STORE_MESSAGES, 'readwrite');
-      transaction.objectStore(STORE_MESSAGES).delete(id);
-      transaction.oncomplete = () => resolve();
-      transaction.onerror = () => reject(transaction.error);
-      transaction.onabort = () => reject(transaction.error || new Error('deleteMessage aborted'));
-    });
+    await DB.deleteMessages([id]);
   },
 
   deleteMessages: async (ids: number[]): Promise<void> => {
@@ -960,11 +1632,50 @@ export const DB = {
       const { preserveContentFavoritesBeforeMessageDeletion } = await import('./contentFavorites');
       await preserveContentFavoritesBeforeMessageDeletion({ ids });
       const db = await openDB();
-      const transaction = db.transaction(STORE_MESSAGES, 'readwrite');
-      const store = transaction.objectStore(STORE_MESSAGES);
-      ids.forEach(id => store.delete(id));
-      return new Promise((resolve) => {
-          transaction.oncomplete = () => resolve();
+      const storeNames = [STORE_MESSAGES, STORE_ASSETS];
+      const hasAnnStore = db.objectStoreNames.contains(STORE_VR_ANNOTATIONS);
+      const hasCharStore = db.objectStoreNames.contains(STORE_CHARACTERS);
+      if (hasAnnStore) storeNames.push(STORE_VR_ANNOTATIONS);
+      if (hasCharStore) storeNames.push(STORE_CHARACTERS);
+      return new Promise((resolve, reject) => {
+          const transaction = db.transaction(storeNames, 'readwrite');
+          const store = transaction.objectStore(STORE_MESSAGES);
+          const assetStore = transaction.objectStore(STORE_ASSETS);
+          const annStore = hasAnnStore ? transaction.objectStore(STORE_VR_ANNOTATIONS) : null;
+          const charStore = hasCharStore ? transaction.objectStore(STORE_CHARACTERS) : null;
+          const uniqueIds = Array.from(new Set(ids));
+          const deletedMessages: Message[] = [];
+          let effects: ReturnType<typeof applyLibraryCardDeletionsInTx> | null = null;
+          let remaining = uniqueIds.length;
+
+          for (const id of uniqueIds) {
+              const req = store.get(id);
+              req.onsuccess = () => {
+                  const msg = req.result as Message | undefined;
+                  if (msg) {
+                      deletedMessages.push(msg);
+                      deleteLinkedSecretNotes(store, msg);
+                  }
+                  deleteMessageVoice(assetStore, id);
+                  store.delete(id);
+                  if (--remaining === 0 && deletedMessages.length > 0) {
+                      effects = applyLibraryCardDeletionsInTx(annStore, charStore, deletedMessages, { rewindBookmarks: true });
+                  }
+              };
+          }
+
+          transaction.oncomplete = () => {
+              if (effects) {
+                  for (const char of effects.changedCharacters) {
+                      scheduleCharacterSafetySnapshot(SESSION_SPACE_ID, withoutRuntimeRecall(char));
+                  }
+                  announceLibraryDeletionEffects(effects);
+              }
+              announceSecretNotesChanged();
+              resolve();
+          };
+          transaction.onerror = () => reject(transaction.error);
+          transaction.onabort = () => reject(transaction.error || new Error('deleteMessages aborted'));
       });
   },
 
@@ -972,24 +1683,40 @@ export const DB = {
     const { preserveContentFavoritesBeforeMessageDeletion } = await import('./contentFavorites');
     await preserveContentFavoritesBeforeMessageDeletion({ charId });
     const db = await openDB();
+    const hasAnnStore = db.objectStoreNames.contains(STORE_VR_ANNOTATIONS);
+    const storeNames = hasAnnStore
+        ? [STORE_MESSAGES, STORE_ASSETS, STORE_VR_ANNOTATIONS]
+        : [STORE_MESSAGES, STORE_ASSETS];
     return new Promise((resolve, reject) => {
-      const transaction = db.transaction(STORE_MESSAGES, 'readwrite');
+      const transaction = db.transaction(storeNames, 'readwrite');
       const store = transaction.objectStore(STORE_MESSAGES);
+      const assetStore = transaction.objectStore(STORE_ASSETS);
+      const annStore = hasAnnStore ? transaction.objectStore(STORE_VR_ANNOTATIONS) : null;
       const index = store.index('charId');
       const request = index.openCursor(IDBKeyRange.only(charId));
+      const deletedMessages: Message[] = [];
+      let effects: ReturnType<typeof applyLibraryCardDeletionsInTx> | null = null;
 
       request.onsuccess = () => {
         const cursor = request.result;
         if (cursor) {
             const m = cursor.value as Message;
             if (!m.groupId) {
+                deletedMessages.push(m);
+                deleteMessageVoice(assetStore, m.id);
                 store.delete(cursor.primaryKey);
             }
             cursor.continue();
+        } else if (deletedMessages.length > 0) {
+            effects = applyLibraryCardDeletionsInTx(annStore, null, deletedMessages, { rewindBookmarks: false });
         }
       };
       request.onerror = () => reject(request.error);
-      transaction.oncomplete = () => resolve();
+      transaction.oncomplete = () => {
+          if (effects) announceLibraryDeletionEffects(effects);
+          announceSecretNotesChanged(charId);
+          resolve();
+      };
       transaction.onerror = () => reject(transaction.error);
       transaction.onabort = () => reject(transaction.error || new Error('clearMessages aborted'));
     });
@@ -1081,6 +1808,20 @@ export const DB = {
       transaction.objectStore(STORE_SOCIAL_POSTS).delete(id);
   },
 
+  /** 一个事务删一批帖子（Spark 帖子保留清理用），评论在帖子行里，跟着一起删。 */
+  deleteSocialPosts: async (ids: string[]): Promise<void> => {
+      if (ids.length === 0) return;
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+          const transaction = db.transaction(STORE_SOCIAL_POSTS, 'readwrite');
+          const store = transaction.objectStore(STORE_SOCIAL_POSTS);
+          for (const id of ids) store.delete(id);
+          transaction.oncomplete = () => resolve();
+          transaction.onerror = () => reject(transaction.error);
+          transaction.onabort = () => reject(transaction.error || new Error('deleteSocialPosts aborted'));
+      });
+  },
+
   clearSocialPosts: async (): Promise<void> => {
       const db = await openDB();
       const transaction = db.transaction(STORE_SOCIAL_POSTS, 'readwrite');
@@ -1117,9 +1858,31 @@ export const DB = {
     transaction.objectStore(STORE_EMOJIS).delete(name);
   },
 
+  // A scan may be older than a re-import or a move in another tab.
+  deleteScannedEmojis: async (items: Emoji[]): Promise<number> => {
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE_EMOJIS, 'readwrite');
+          const store = tx.objectStore(STORE_EMOJIS);
+          let removed = 0;
+          for (const item of items) {
+              const request = store.get(item.name);
+              request.onsuccess = () => {
+                  const current: Emoji | undefined = request.result;
+                  if (current && current.url === item.url && current.categoryId === item.categoryId) {
+                      store.delete(item.name);
+                      removed++;
+                  }
+              };
+          }
+          tx.oncomplete = () => resolve(removed);
+          tx.onabort = () => reject(tx.error || new Error('清除失败，请重试'));
+      });
+  },
+
   // 表情包重命名: name 是主键, 改名 = 删旧键 + 写新键 (保留 url / categoryId)。
   // 新名为空、与旧名相同、或已被占用都会抛错, 让调用方提示用户。
-  renameEmoji: async (oldName: string, newName: string): Promise<void> => {
+  renameEmoji: async (oldName: string, newName: string, expectedUrl?: string): Promise<void> => {
     const trimmed = newName.trim();
     if (!trimmed) throw new Error('表情包名称不能为空');
     if (trimmed === oldName) return;
@@ -1130,7 +1893,7 @@ export const DB = {
       const getReq = store.get(oldName);
       getReq.onsuccess = () => {
         const record = getReq.result as Emoji | undefined;
-        if (!record) { reject(new Error('未找到要重命名的表情包')); return; }
+        if (!record || (expectedUrl !== undefined && record.url !== expectedUrl)) { reject(new Error('原表情已变更，请重新选择')); return; }
         const dupReq = store.get(trimmed);
         dupReq.onsuccess = () => {
           if (dupReq.result) { reject(new Error('已存在同名表情包')); return; }
@@ -1153,11 +1916,23 @@ export const DB = {
               resolve([]);
               return;
           }
-          const transaction = db.transaction(STORE_EMOJI_CATEGORIES, 'readonly');
+          const transaction = db.transaction([STORE_EMOJI_CATEGORIES, STORE_CHARACTERS], 'readonly');
           const store = transaction.objectStore(STORE_EMOJI_CATEGORIES);
           const request = store.getAll();
-          request.onsuccess = () => resolve(request.result || []);
-          request.onerror = () => reject(request.error);
+          request.onsuccess = () => {
+              // Show the current default even for already-received packs. Keep
+              // this read-only, so a concurrent manual rename cannot be lost.
+              request.result.forEach((group: EmojiCategory, i) => {
+                  const id = legacyStickerGroupOwner(group);
+                  if (!id) return;
+                  const owner = transaction.objectStore(STORE_CHARACTERS).get(id);
+                  owner.onsuccess = () => {
+                      if (owner.result) request.result[i] = stickerGroupFor(owner.result, group);
+                  };
+              });
+          };
+          transaction.oncomplete = () => resolve(request.result);
+          transaction.onabort = () => reject(transaction.error);
       });
   },
 
@@ -1165,6 +1940,10 @@ export const DB = {
       const db = await openDB();
       const transaction = db.transaction(STORE_EMOJI_CATEGORIES, 'readwrite');
       transaction.objectStore(STORE_EMOJI_CATEGORIES).put(category);
+      await new Promise<void>((resolve, reject) => {
+          transaction.oncomplete = () => resolve();
+          transaction.onabort = () => reject(transaction.error);
+      });
   },
 
   deleteEmojiCategory: async (id: string): Promise<void> => {
@@ -1253,13 +2032,21 @@ export const DB = {
       if (cats.length === 0) {
           await DB.saveEmojiCategory({ id: 'default', name: '默认', isSystem: true });
           // 去掉 isSystem 标记，允许用户在 UI 里直接删除此分类
-          await DB.saveEmojiCategory({ id: SULLY_CATEGORY_ID, name: 'Sully 专属', isSystem: false });
+          await DB.saveEmojiCategory({ id: SULLY_CATEGORY_ID, name: 'Sully 专属', isSystem: false, allowedCharacterIds: [BUILTIN_SULLY_ID] });
           const db = await openDB();
           const tx = db.transaction(STORE_EMOJIS, 'readwrite');
           const store = tx.objectStore(STORE_EMOJIS);
-          SULLY_PRESET_EMOJIS.forEach(emoji => store.put(emoji));
+          SULLY_PRESET_EMOJIS.forEach(emoji => store.put({...emoji,builtIn:true}));
           await new Promise(resolve => { tx.oncomplete = resolve; });
+          return;
       }
+      // 老用户的「Sully 专属」建时没绑角色，所有角色都看得到。只补绑从没改过可见范围的那份：
+      // 表情管理改过范围都会写下 personalOnly，凭它认出用户自己的选择，不覆盖。
+      // Sully 已被删掉的不绑，免得分类凭空消失；以后删 Sully 时由 cleanupEmojiResidue 连分类一起清。
+      const sullyCategory = cats.find(c => c.id === SULLY_CATEGORY_ID);
+      if (!sullyCategory || sullyCategory.allowedCharacterIds !== undefined || sullyCategory.personalOnly !== undefined) return;
+      const sully = await DB.getCharacter(BUILTIN_SULLY_ID).catch(() => undefined);
+      if (sully) await DB.saveEmojiCategory({ ...sullyCategory, allowedCharacterIds: [BUILTIN_SULLY_ID] });
   },
 
   getThemes: async (): Promise<ChatTheme[]> => {
@@ -1302,6 +2089,35 @@ export const DB = {
     });
   },
 
+  /**
+   * 启动时装载桌面外观用到的那几类资源：壁纸、锁屏壁纸、自定义字体、图标、小组件、外观预设、桌面装饰。
+   * assets 表里还存着语音、语音合成缓存、歌曲缓存等大块数据，开机用不到，所以按键名和键前缀取，不整表读。
+   * 返回顺序与整表读取一致（按键排序）。启动逻辑要读新的键时，在下面两份清单里登记。
+   */
+  getStartupAssets: async (): Promise<{id: string, data: string}[]> => {
+    const exactKeys = ['wallpaper', 'lock_wallpaper', 'launcherWidgetImage', 'custom_font_data'];
+    const prefixes = ['icon_', 'widget_', 'appearance_preset_', 'deco_'];
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const transaction = db.transaction(STORE_ASSETS, 'readonly');
+      const store = transaction.objectStore(STORE_ASSETS);
+      const rows: {id: string, data: string}[] = [];
+      for (const key of exactKeys) {
+        const request = store.get(key);
+        request.onsuccess = () => { if (request.result) rows.push(request.result); };
+      }
+      for (const prefix of prefixes) {
+        // 上界取「前缀末位字符加一」，正好圈住所有以该前缀开头的键，一个不多一个不少。
+        const upper = prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
+        const request = store.getAll(IDBKeyRange.bound(prefix, upper, false, true));
+        request.onsuccess = () => { for (const row of request.result) rows.push(row); };
+      }
+      transaction.oncomplete = () => resolve(rows.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)));
+      transaction.onerror = () => reject(transaction.error);
+      transaction.onabort = () => reject(transaction.error || new Error('读取启动资源失败'));
+    });
+  },
+
   getAsset: async (id: string): Promise<string | null> => {
       const db = await openDB();
       return new Promise((resolve, reject) => {
@@ -1326,6 +2142,19 @@ export const DB = {
     });
   },
 
+  // Commit a preset together with its provenance so a failed save cannot advance its version.
+  saveAssetBatch: async (entries: Array<{id:string;data:string}>): Promise<void> => {
+    const db=await openDB();
+    return new Promise((resolve,reject)=>{
+      const transaction=db.transaction(STORE_ASSETS,'readwrite');
+      const store=transaction.objectStore(STORE_ASSETS);
+      for(const entry of entries)store.put(entry);
+      transaction.oncomplete=()=>resolve();
+      transaction.onerror=()=>reject(transaction.error);
+      transaction.onabort=()=>reject(transaction.error||new Error('Asset batch aborted'));
+    });
+  },
+
   getAssetRaw: async (id: string): Promise<any | null> => {
       const db = await openDB();
       return new Promise((resolve, reject) => {
@@ -1335,6 +2164,49 @@ export const DB = {
           request.onsuccess = () => resolve(request.result?.data ?? null);
           request.onerror = () => reject(request.error);
       });
+  },
+
+  getMessageVoice: async (id: number): Promise<StoredMessageVoice | null> => {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_ASSETS);
+      readMessageVoice(tx.objectStore(STORE_ASSETS), id, resolve);
+      tx.onabort = () => reject(tx.error);
+    });
+  },
+
+  // Other callers can synthesize the same request concurrently with a chat.
+  // Keep the first durable take stable for every message that references it.
+  cacheTtsIfMissing: async (id: string, data: { blob: Blob; createdAt: number }): Promise<void> => {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_ASSETS, 'readwrite');
+      const store = tx.objectStore(STORE_ASSETS);
+      const read = store.get(id);
+      read.onsuccess = () => {
+        if (!(read.result?.data?.blob instanceof Blob)) store.put({ id, data });
+      };
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+    });
+  },
+
+  /** A late TTS response cannot attach old audio to an edited or replaced bubble. */
+  saveMessageVoiceIfCurrent: async (message: Message, data: StoredMessageVoice, source?: TtsAudioSource): Promise<boolean> => {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction([STORE_MESSAGES, STORE_ASSETS], 'readwrite');
+      let matched = false;
+      const read = tx.objectStore(STORE_MESSAGES).get(message.id);
+      read.onsuccess = () => {
+        const row = read.result as Message | undefined;
+        if (row?.charId !== message.charId || row.type !== message.type || row.content !== message.content) return;
+        matched = true;
+        putMessageVoice(tx.objectStore(STORE_ASSETS), message.id, data, source);
+      };
+      tx.oncomplete = () => resolve(matched);
+      tx.onabort = () => reject(tx.error || new Error('语音缓存保存失败'));
+    });
   },
 
   saveAssetRaw: async (id: string, data: any): Promise<void> => {
@@ -1352,55 +2224,100 @@ export const DB = {
     const db = await openDB();
     return new Promise((resolve, reject) => {
       const transaction = db.transaction(STORE_ASSETS, 'readwrite');
-      transaction.objectStore(STORE_ASSETS).delete(id);
+      const store = transaction.objectStore(STORE_ASSETS);
+      const voice = /^voice_msg_(\d+)$/.exec(id);
+      if (voice) deleteMessageVoice(store, Number(voice[1]));
+      else store.delete(id);
       transaction.oncomplete = () => resolve();
       transaction.onerror = () => reject(transaction.error);
       transaction.onabort = () => reject(transaction.error || new Error('deleteAsset aborted'));
     });
   },
 
+  /** 只读键名、不读值，按前缀列出 assets 表里的键。字体库对账用：单个字体文件动辄十几 MB，不能为了数个数整条读出来。 */
+  listAssetKeys: async (prefix: string): Promise<string[]> => {
+    const db = await openDB();
+    // 上界取「前缀末位字符加一」，正好圈住所有以该前缀开头的键。
+    const upper = prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
+    return new Promise((resolve, reject) => {
+      const request = db.transaction(STORE_ASSETS, 'readonly').objectStore(STORE_ASSETS)
+        .getAllKeys(IDBKeyRange.bound(prefix, upper, false, true));
+      request.onsuccess = () => resolve((request.result as IDBValidKey[]).filter((key): key is string => typeof key === 'string'));
+      request.onerror = () => reject(request.error);
+    });
+  },
+
+  /** 同一个事务里写入并删除若干 assets 行：删文件和改索引要么一起生效，要么都不生效。 */
+  commitAssetChanges: async (puts: Array<{id: string; data: string}>, deletes: string[]): Promise<void> => {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const transaction = db.transaction(STORE_ASSETS, 'readwrite');
+      const store = transaction.objectStore(STORE_ASSETS);
+      for (const entry of puts) store.put(entry);
+      for (const id of deletes) store.delete(id);
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error);
+      transaction.onabort = () => reject(transaction.error || new Error('Asset changes aborted'));
+    });
+  },
+
   // ─── Blob 资源（图片二进制，见 utils/blobRef.ts）───────────────
   // IndexedDB 原生支持存 Blob（结构化克隆），比 base64 省 ~33% 空间、不占 JS 堆，
   // 读出后用 URL.createObjectURL 渲染即可。旧库（<v65）可能还没有此 store，读操作做空兜底。
-  getBlobAsset: async (id: string): Promise<Blob | null> => {
-      const db = await openDB();
-      if (!db.objectStoreNames.contains(STORE_BLOB_ASSETS)) return null;
-      return new Promise((resolve, reject) => {
-          const transaction = db.transaction(STORE_BLOB_ASSETS, 'readonly');
-          const store = transaction.objectStore(STORE_BLOB_ASSETS);
-          const request = store.get(id);
-          request.onsuccess = () => resolve((request.result?.blob as Blob) ?? null);
-          request.onerror = () => reject(request.error);
-      });
-  },
-
-  putBlobAsset: async (id: string, blob: Blob): Promise<void> => {
-      const db = await openDB();
-      return new Promise((resolve, reject) => {
-          const transaction = db.transaction(STORE_BLOB_ASSETS, 'readwrite');
-          transaction.objectStore(STORE_BLOB_ASSETS).put({ id, blob });
-          transaction.oncomplete = () => resolve();
-          transaction.onerror = () => reject(transaction.error);
-          transaction.onabort = () => reject(transaction.error || new Error('putBlobAsset aborted'));
-      });
-  },
+  getBlobAsset: async (id: string): Promise<Blob | null> => (await import('./sharedBlobPool')).readSharedBlob(id),
+  putBlobAsset: async (id: string, blob: Blob): Promise<void> => (await import('./sharedBlobPool')).storeSharedBlob(id, blob),
 
   deleteBlobAsset: async (id: string): Promise<void> => {
-      const db = await openDB();
-      if (!db.objectStoreNames.contains(STORE_BLOB_ASSETS)) return;
-      return new Promise((resolve, reject) => {
-          const transaction = db.transaction(STORE_BLOB_ASSETS, 'readwrite');
-          transaction.objectStore(STORE_BLOB_ASSETS).delete(id);
-          transaction.oncomplete = () => resolve();
-          transaction.onerror = () => reject(transaction.error);
-          transaction.onabort = () => reject(transaction.error || new Error('deleteBlobAsset aborted'));
-      });
+    await withSharedAssetLock('exclusive', async () => {
+      // Pool records are implementation details, never public deletion handles.
+      if (id.startsWith('pool_') || !canCoordinateAssetDeletion() && listUserSpaces().length > 1) return;
+      const { isSharedAssetReferenced } = await import('./spaceAssets');
+      if (await isSharedAssetReferenced(id)) return;
+      await (await import('./sharedBlobPool')).removeSharedBlob(id);
+    });
   },
+
+  // 上面那个入口的批量版，给孤儿回收用（utils/blobGc.ts）：一批候选只把全部用户空间复查一遍。
+  // 守卫与单张入口逐条相同（pool_ 不删；多用户且无法跨页面协调时不删；仍被引用的不删）。
+  // 「复查 + 删除」必须待在同一把独占锁里：挡的是别的页面在两者之间写入引用。
+  // 复查中途出错直接上抛，此时一张都还没删。返回真正删掉的 id。
+  deleteUnreferencedBlobAssets: async (ids: readonly string[]): Promise<string[]> =>
+    withSharedAssetLock('exclusive', async () => {
+      const candidates = [...new Set(ids)].filter(id => !id.startsWith('pool_'));
+      if (!candidates.length || !canCoordinateAssetDeletion() && listUserSpaces().length > 1) return [];
+      const referenced = await (await import('./spaceAssets')).findReferencedSharedAssets(candidates);
+      const doomed = candidates.filter(id => !referenced.has(id));
+      if (!doomed.length) return [];
+      const db = await openSpaceDB(DEFAULT_SPACE_ID);
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORE_BLOB_ASSETS, 'readwrite'), table = tx.objectStore(STORE_BLOB_ASSETS);
+        // 与 sharedBlobPool.removeSharedBlob 同义，只是整批共用一趟游标：先删各自的行，
+        // 行若是别名，它指向的共享文件只有在剩下的行里再没有别名指着时才删。
+        const orphaned = new Set<string>();
+        let left = doomed.length;
+        for (const id of doomed) {
+          const req = table.get(id);
+          req.onsuccess = () => {
+            if (req.result?.sharedBlobId) orphaned.add(req.result.sharedBlobId);
+            table.delete(id);
+            if (--left || !orphaned.size) return;
+            const cursor = table.openCursor();
+            cursor.onsuccess = () => {
+              const row = cursor.result;
+              if (row) { orphaned.delete(row.value?.sharedBlobId); row.continue(); }
+              else for (const canonical of orphaned) table.delete(canonical);
+            };
+          };
+        }
+        tx.oncomplete = () => resolve(); tx.onerror = tx.onabort = () => reject(tx.error || new Error('deleteUnreferencedBlobAssets aborted'));
+      });
+      return doomed;
+    }),
 
   // 只列 blobRef 命名空间的 id（img_ 存量 / b_ SDK 新生成）。blob_assets 是混用表，
   // GC 的世界观必须限制在自己的前缀内；今后往这张表加新 id 族时不得使用这两个前缀。
   listBlobAssetIds: async (): Promise<string[]> => {
-      const db = await openDB();
+      const db = await openSpaceDB(DEFAULT_SPACE_ID);
       if (!db.objectStoreNames.contains(STORE_BLOB_ASSETS)) return [];
       return new Promise((resolve, reject) => {
           const transaction = db.transaction(STORE_BLOB_ASSETS, 'readonly');
@@ -1428,7 +2345,7 @@ export const DB = {
   ): Promise<{ rows: unknown[]; lastKey: IDBValidKey | null }> => {
       const db = await openDB();
       if (!db.objectStoreNames.contains(storeName)) return { rows: [], lastKey: null };
-      return new Promise((resolve, reject) => {
+      return new Promise<{ rows: unknown[]; lastKey: IDBValidKey | null }>((resolve, reject) => {
           const transaction = db.transaction(storeName, 'readonly');
           const store = transaction.objectStore(storeName);
           const range = afterKey === null ? undefined : IDBKeyRange.lowerBound(afterKey, true);
@@ -1447,6 +2364,12 @@ export const DB = {
           rowsRequest.onerror = () => reject(rowsRequest.error);
           keysRequest.onerror = () => reject(keysRequest.error);
           transaction.onabort = () => reject(transaction.error || new Error('getStoreRowsPage aborted'));
+      }).catch(async error => {
+          if (!isLargeValueReadError(error)) throw error;
+          // 引用扫描把短页当作表尾，重读必须覆盖原页。单条读失败也要中止，不能漏掉活图。
+          const { rows, last, done } = await readStoreByKey(db, storeName, afterKey ?? undefined, limit);
+          if (!done && rows.length < limit) throw error;
+          return { rows, lastKey: last ?? null };
       });
   },
 
@@ -1784,6 +2707,19 @@ export const DB = {
       });
   },
 
+  /** 一次查询找出此刻有到期定时消息的角色。轮询先看这个集合，只对其中的角色再逐个取消息。 */
+  getCharIdsWithDueScheduledMessages: async (): Promise<Set<string>> => {
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+          const request = db.transaction(STORE_SCHEDULED, 'readonly').objectStore(STORE_SCHEDULED).getAll();
+          request.onsuccess = () => {
+              const now = Date.now();
+              resolve(new Set((request.result as ScheduledMessage[]).filter(m => m.dueAt <= now).map(m => m.charId)));
+          };
+          request.onerror = () => reject(request.error);
+      });
+  },
+
   deleteScheduledMessage: async (id: string): Promise<void> => {
       const db = await openDB();
       return new Promise((resolve, reject) => {
@@ -1797,8 +2733,27 @@ export const DB = {
 
   saveUserProfile: async (profile: UserProfile): Promise<void> => {
       const db = await openDB();
-      const transaction = db.transaction(STORE_USER, 'readwrite');
-      transaction.objectStore(STORE_USER).put({ ...profile, id: 'me' });
+      return new Promise((resolve,reject)=>{
+          const transaction=db.transaction(STORE_USER,'readwrite'),store=transaction.objectStore(STORE_USER),request=store.get('me');
+          request.onsuccess=()=>{
+              // 桌宠造型和 3D 衣柜各自独立保存。旧档案表单不能覆盖造型室刚写入的工程。
+              const vectorPet=request.result?.chibiStudio?.vectorPet;
+              store.put({...profile,wardrobeOutfits:request.result?.wardrobeOutfits??profile.wardrobeOutfits,
+                  ...(vectorPet && {chibiStudio:{...profile.chibiStudio,vectorPet}}),id:'me'});
+          };
+          transaction.oncomplete=()=>resolve();transaction.onerror=transaction.onabort=()=>reject(transaction.error);
+      });
+  },
+
+  /** Wardrobe is edited independently of profile forms; merge within one transaction. */
+  updateWardrobeOutfits: async (update:(items:NonNullable<UserProfile['wardrobeOutfits']>)=>NonNullable<UserProfile['wardrobeOutfits']>):Promise<NonNullable<UserProfile['wardrobeOutfits']>> => {
+      const db=await openDB();
+      return new Promise((resolve,reject)=>{
+          const tx=db.transaction(STORE_USER,'readwrite'),store=tx.objectStore(STORE_USER),request=store.get('me');
+          let items:NonNullable<UserProfile['wardrobeOutfits']>=[],failure:unknown;
+          request.onsuccess=()=>{try{const profile=request.result??{id:'me',name:'我',avatar:'',bio:''};items=update(profile.wardrobeOutfits??[]);store.put({...profile,wardrobeOutfits:items});}catch(e){failure=e;tx.abort();}};
+          tx.oncomplete=()=>resolve(items);tx.onerror=tx.onabort=()=>reject(failure??tx.error);
+      });
   },
 
   getUserProfile: async (): Promise<UserProfile | null> => {
@@ -1843,6 +2798,8 @@ export const DB = {
       transaction.objectStore(STORE_DIARIES).delete(id);
   },
 
+  getContractRecords: async (charId: string) => readContractRecords(await openDB(), charId),
+
   getAllTasks: async (): Promise<Task[]> => {
       const db = await openDB();
       if (!db.objectStoreNames.contains(STORE_TASKS)) return [];
@@ -1856,42 +2813,55 @@ export const DB = {
       });
   },
 
-  saveTask: async (task: Task): Promise<void> => {
-      const db = await openDB();
-      const transaction = db.transaction(STORE_TASKS, 'readwrite');
-      transaction.objectStore(STORE_TASKS).put(task);
+  saveTask: async (task: Task, expected?: Task): Promise<void> =>
+      writeCalendarRecord(await openDB(), 'tasks', task.id, task, undefined, expected),
+
+  saveContractTask: async (task: Task, expected?: Task, replay = false, stamp?: { timestamp?: number; metadata?: Message['metadata'] }): Promise<void> =>
+      writeCalendarRecord(await openDB(), 'tasks', task.id, task, replay ? 'insert-only' : undefined, expected, stamp ?? {}),
+
+  saveTaskWitness: async (original: Task, text?: string, charId?: string, _content?: string): Promise<boolean> => {
+      if (charId && charId !== (original.appointment?.charId || original.supervisorId)) return false;
+      return syncContractNote(await openDB(), original, text);
   },
 
-  deleteTask: async (id: string): Promise<void> => {
-      const db = await openDB();
-      const transaction = db.transaction(STORE_TASKS, 'readwrite');
-      transaction.objectStore(STORE_TASKS).delete(id);
-  },
+  deleteTask: async (id: string): Promise<void> =>
+      writeCalendarRecord(await openDB(), 'tasks', id),
 
-  getAllAnniversaries: async (): Promise<Anniversary[]> => {
+  getAllAnniversaries: async (id?: string): Promise<Anniversary[]> => {
       const db = await openDB();
       if (!db.objectStoreNames.contains(STORE_ANNIVERSARIES)) return [];
 
       return new Promise((resolve, reject) => {
           const transaction = db.transaction(STORE_ANNIVERSARIES, 'readonly');
           const store = transaction.objectStore(STORE_ANNIVERSARIES);
-          const request = store.getAll();
+          const request = store.getAll(id);
           request.onsuccess = () => resolve(request.result || []);
           request.onerror = () => reject(request.error);
       });
   },
 
-  saveAnniversary: async (anniversary: Anniversary): Promise<void> => {
+  getCharacterAnniversaries: async (charId: string): Promise<Anniversary[]> => {
       const db = await openDB();
-      const transaction = db.transaction(STORE_ANNIVERSARIES, 'readwrite');
-      transaction.objectStore(STORE_ANNIVERSARIES).put(anniversary);
+      const store = db.transaction(STORE_ANNIVERSARIES).objectStore(STORE_ANNIVERSARIES);
+      const indexed = store.indexNames.contains('charId');
+      const request = indexed ? store.index('charId').getAll(charId) : store.getAll();
+      return new Promise((resolve, reject) => {
+          request.onsuccess = () => resolve(indexed ? request.result : request.result.filter(row => row.charId === charId));
+          request.onerror = () => reject(request.error);
+      });
   },
 
-  deleteAnniversary: async (id: string): Promise<void> => {
-      const db = await openDB();
-      const transaction = db.transaction(STORE_ANNIVERSARIES, 'readwrite');
-      transaction.objectStore(STORE_ANNIVERSARIES).delete(id);
-  },
+  saveAnniversary: async (anniversary: Anniversary, preserveThought = false, expected?: Anniversary): Promise<void> =>
+      writeCalendarRecord(await openDB(), 'anniversaries', anniversary.id, anniversary, preserveThought ? 'preserve-thought' : undefined, expected),
+
+  addChatCalendarEvent: async (anniversary: Anniversary): Promise<void> =>
+      writeCalendarRecord(await openDB(), 'anniversaries', anniversary.id, anniversary, 'insert-only'),
+
+  saveAnniversaryThought: async (original: Anniversary, text?: string): Promise<boolean> =>
+      syncContractNote(await openDB(), original, text),
+
+  deleteAnniversary: async (id: string): Promise<void> =>
+      writeCalendarRecord(await openDB(), 'anniversaries', id),
 
   getRoomTodo: async (charId: string, date: string): Promise<RoomTodo | null> => {
       const db = await openDB();
@@ -1951,10 +2921,18 @@ export const DB = {
       });
   },
 
-  saveDailySchedule: async (schedule: DailySchedule): Promise<void> => {
+  saveDailySchedule: async (projection: DailySchedule): Promise<void> => {
+      if (!projection.generatedAt) return; // 只有确认约定，还没有当天的生成记录
+      const schedule = stripContractSlots(projection);
       const db = await openDB();
-      const transaction = db.transaction(STORE_DAILY_SCHEDULE, 'readwrite');
-      transaction.objectStore(STORE_DAILY_SCHEDULE).put(schedule);
+      const put = await prepareScheduleWrite(db, schedule);
+      return new Promise((resolve, reject) => {
+          const transaction = db.transaction(STORE_DAILY_SCHEDULE, 'readwrite');
+          put(transaction.objectStore(STORE_DAILY_SCHEDULE));
+          transaction.oncomplete = () => resolve();
+          transaction.onerror = () => reject(transaction.error);
+          transaction.onabort = () => reject(transaction.error);
+      });
   },
 
   deleteDailySchedule: async (charId: string, date: string): Promise<void> => {
@@ -2017,29 +2995,7 @@ export const DB = {
       });
   },
 
-  getScheduleCoverImage: async (charId: string): Promise<string | null> => {
-      const db = await openDB();
-      return new Promise((resolve, reject) => {
-          if (!db.objectStoreNames.contains(STORE_DAILY_SCHEDULE)) { resolve(null); return; }
-          const transaction = db.transaction(STORE_DAILY_SCHEDULE, 'readonly');
-          const store = transaction.objectStore(STORE_DAILY_SCHEDULE);
-          const req = store.openCursor();
-          req.onsuccess = () => {
-              const cursor = req.result;
-              if (cursor) {
-                  const val = cursor.value as DailySchedule;
-                  if (val.charId === charId && val.coverImage) {
-                      resolve(val.coverImage);
-                      return;
-                  }
-                  cursor.continue();
-              } else {
-                  resolve(null);
-              }
-          };
-          req.onerror = () => reject(req.error);
-      });
-  },
+  getScheduleCoverImage: async (charId: string) => readScheduleCover(await openDB(), charId),
 
   // ─── Handbook (手账) ───
   getHandbook: async (date: string): Promise<HandbookEntry | null> => {
@@ -2163,16 +3119,105 @@ export const DB = {
       });
   },
 
-  saveLifeRecord: async (record: LifeRecord): Promise<void> => {
+  saveLifeRecord: async (record: LifeRecord): Promise<void> => DB.saveLifeRecords([record]),
+
+  saveLifeRecords: async (records: LifeRecord[]): Promise<void> => {
+      if (records.some(record => !isRecordableLifeDate(record.date))) throw new Error('请选择今天或更早的记录日期');
       const db = await openDB();
-      const tx = db.transaction(STORE_LIFE_RECORDS, 'readwrite');
-      tx.objectStore(STORE_LIFE_RECORDS).put(record);
+      return new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE_LIFE_RECORDS, 'readwrite');
+          const store = tx.objectStore(STORE_LIFE_RECORDS);
+          for (const record of records) store.put(record);
+          tx.oncomplete = () => resolve();
+          tx.onabort = () => reject(tx.error || new Error('生活记录保存失败'));
+      });
+  },
+
+  /** 原位修改，拒绝用旧表单复活已经删除或被否决的记录。拆餐与原餐同事务。 */
+  editLifeRecord: async (original: LifeRecord, next: LifeRecord, second?: LifeRecord): Promise<void> => {
+      if (original.id !== next.id || original.module !== next.module || !isRecordableLifeDate(next.date)
+          || (second && (next.module !== 'diet' || second.module !== 'diet' || second.date !== next.date))) {
+          throw new Error('请核对条目和日期');
+      }
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE_LIFE_RECORDS, 'readwrite');
+          const store = tx.objectStore(STORE_LIFE_RECORDS);
+          const req = store.get(original.id);
+          req.onsuccess = () => {
+              if (JSON.stringify(req.result) !== JSON.stringify(original) || req.result.reviewStatus === 'rejected') {
+                  tx.abort();
+                  return;
+              }
+              store.put(next);
+              if (second) store.add(second);
+          };
+          tx.oncomplete = () => resolve();
+          tx.onabort = () => reject(tx.error || new Error('记录已变更，请重新打开核对'));
+      });
+  },
+
+  /** 账本与角色代记镜像同时修改，原交易编号继续用于卡片撤销。 */
+  editLifeTransaction: async (original: BankTransaction, next: BankTransaction, mirror?: LifeRecord) => {
+      if (original.id !== next.id || !isRecordableLifeDate(next.dateStr) || (mirror && mirror.bankTxId !== next.id)) {
+          throw new Error('请核对账目和日期');
+      }
+      const db = await openDB();
+      return new Promise<void>((resolve, reject) => {
+          const tx = db.transaction([STORE_BANK_TX, STORE_LIFE_RECORDS], 'readwrite');
+          const ledger = tx.objectStore(STORE_BANK_TX);
+          const req = ledger.get(original.id);
+          req.onsuccess = () => {
+              if (JSON.stringify(req.result) !== JSON.stringify(original)) { tx.abort(); return; }
+              ledger.put(next);
+              if (!mirror) return;
+              const records = tx.objectStore(STORE_LIFE_RECORDS);
+              const linked = records.get(mirror.id);
+              linked.onsuccess = () => {
+                  if (linked.result?.bankTxId !== next.id || linked.result.reviewStatus === 'rejected') { tx.abort(); return; }
+                  records.put({ ...linked.result, date: next.dateStr, kind: next.type || 'expense',
+                      payload: { ...linked.result.payload, amount: next.amount, note: next.note } });
+              };
+          };
+          tx.oncomplete = () => resolve();
+          tx.onabort = () => reject(tx.error || new Error('账目已变更，请重新打开核对'));
+      });
   },
 
   deleteLifeRecord: async (id: string): Promise<void> => {
       const db = await openDB();
-      const tx = db.transaction(STORE_LIFE_RECORDS, 'readwrite');
-      tx.objectStore(STORE_LIFE_RECORDS).delete(id);
+      return new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE_LIFE_RECORDS, 'readwrite');
+          tx.objectStore(STORE_LIFE_RECORDS).delete(id);
+          tx.oncomplete = () => resolve();
+          tx.onabort = () => reject(tx.error || new Error('生活记录删除失败'));
+      });
+  },
+
+  // Replace only the reviewed day's active boundaries. A simultaneous edit must be shown again.
+  correctPeriodDay: async (date: string, expectedIds: string[], replacement: LifeRecord | null, append = false): Promise<void> => {
+      if (!isRecordableLifeDate(date) || (replacement && (replacement.date !== date ||
+          replacement.module !== 'period' || !['start', 'end'].includes(replacement.kind)))) throw new Error('经期记录日期或类型有误');
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE_LIFE_RECORDS, 'readwrite');
+          const store = tx.objectStore(STORE_LIFE_RECORDS);
+          const query = store.index('date').getAll(date);
+          let conflict = false;
+          query.onsuccess = () => {
+              const active = (query.result as LifeRecord[]).filter(r => r.module === 'period' && r.reviewStatus !== 'rejected');
+              const expected = new Set(expectedIds);
+              if (active.length !== expected.size || active.some(r => !expected.has(r.id))) {
+                  conflict = true;
+                  tx.abort();
+                  return;
+              }
+              if (!append) for (const row of active) store.delete(row.id);
+              if (replacement) store.add(replacement);
+          };
+          tx.oncomplete = () => resolve();
+          tx.onabort = () => reject(conflict ? new Error('这一天的记录刚刚有变动，请重新核对') : tx.error || new Error('经期更正未保存'));
+      });
   },
 
   getAllMedPlans: async (): Promise<MedPlan[]> => {
@@ -2188,14 +3233,22 @@ export const DB = {
 
   saveMedPlan: async (plan: MedPlan): Promise<void> => {
       const db = await openDB();
-      const tx = db.transaction(STORE_MED_PLANS, 'readwrite');
-      tx.objectStore(STORE_MED_PLANS).put(plan);
+      return new Promise<void>((resolve, reject) => {
+          const tx = db.transaction(STORE_MED_PLANS, 'readwrite');
+          tx.objectStore(STORE_MED_PLANS).put(plan);
+          tx.oncomplete = () => resolve();
+          tx.onabort = () => reject(tx.error || new Error('保存失败'));
+      });
   },
 
   deleteMedPlan: async (id: string): Promise<void> => {
       const db = await openDB();
-      const tx = db.transaction(STORE_MED_PLANS, 'readwrite');
-      tx.objectStore(STORE_MED_PLANS).delete(id);
+      return new Promise<void>((resolve, reject) => {
+          const tx = db.transaction(STORE_MED_PLANS, 'readwrite');
+          tx.objectStore(STORE_MED_PLANS).delete(id);
+          tx.oncomplete = () => resolve();
+          tx.onabort = () => reject(tx.error || new Error('保存失败'));
+      });
   },
 
   getLifeRecordSettings: async (): Promise<LifeRecordSettings | null> => {
@@ -2209,10 +3262,62 @@ export const DB = {
       });
   },
 
+  // 周目标失焦与快捷计划保存可能紧接发生，事务内按字段合并，避免旧快照回写。
+  patchLifeRecordSettings: async (patch: Partial<LifeRecordSettings>): Promise<LifeRecordSettings> => {
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE_LIFE_SETTINGS, 'readwrite');
+          const store = tx.objectStore(STORE_LIFE_SETTINGS);
+          const req = store.get('main');
+          let next: LifeRecordSettings;
+          req.onsuccess = () => {
+              next = { ...req.result, ...patch, id: 'main' };
+              store.put(next);
+          };
+          tx.oncomplete = () => resolve(next);
+          tx.onabort = () => reject(tx.error || new Error('设置保存失败'));
+      });
+  },
+
   saveLifeRecordSettings: async (settings: LifeRecordSettings): Promise<void> => {
       const db = await openDB();
-      const tx = db.transaction(STORE_LIFE_SETTINGS, 'readwrite');
-      tx.objectStore(STORE_LIFE_SETTINGS).put({ ...settings, id: 'main' });
+      return new Promise<void>((resolve, reject) => {
+          const tx = db.transaction(STORE_LIFE_SETTINGS, 'readwrite');
+          tx.objectStore(STORE_LIFE_SETTINGS).put({ ...settings, id: 'main' });
+          tx.oncomplete = () => resolve();
+          tx.onabort = () => reject(tx.error || new Error('保存失败'));
+      });
+  },
+
+  getAllWorkoutRoutines: async (): Promise<WorkoutRoutine[]> => {
+      const db = await openDB();
+      if (!db.objectStoreNames.contains(STORE_WORKOUT_ROUTINES)) return [];
+      return new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE_WORKOUT_ROUTINES, 'readonly');
+          const req = tx.objectStore(STORE_WORKOUT_ROUTINES).getAll();
+          req.onsuccess = () => resolve((req.result || []).sort((a: WorkoutRoutine, b: WorkoutRoutine) => (b.updatedAt || 0) - (a.updatedAt || 0)));
+          req.onerror = () => reject(req.error);
+      });
+  },
+
+  saveWorkoutRoutine: async (routine: WorkoutRoutine): Promise<void> => {
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE_WORKOUT_ROUTINES, 'readwrite');
+          tx.objectStore(STORE_WORKOUT_ROUTINES).put(routine);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+      });
+  },
+
+  deleteWorkoutRoutine: async (id: string): Promise<void> => {
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE_WORKOUT_ROUTINES, 'readwrite');
+          tx.objectStore(STORE_WORKOUT_ROUTINES).delete(id);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+      });
   },
 
   getAllCourses: async (): Promise<StudyCourse[]> => {
@@ -2230,7 +3335,8 @@ export const DB = {
   saveCourse: async (course: StudyCourse): Promise<void> => {
       const db = await openDB();
       const transaction = db.transaction(STORE_COURSES, 'readwrite');
-      transaction.objectStore(STORE_COURSES).put(course);
+      // 自习室每次保存都是在学（换章节、生成讲义、学完一章），保存时间就是「最近学习时间」
+      transaction.objectStore(STORE_COURSES).put({ ...course, widgetDigest: courseWidgetDigest(course, Date.now()) });
   },
 
   deleteCourse: async (id: string): Promise<void> => {
@@ -2279,7 +3385,7 @@ export const DB = {
   saveGame: async (game: GameSession): Promise<void> => {
       const db = await openDB();
       const transaction = db.transaction(STORE_GAMES, 'readwrite');
-      transaction.objectStore(STORE_GAMES).put(game);
+      transaction.objectStore(STORE_GAMES).put({ ...game, widgetDigest: gameWidgetDigest(game) });
   },
 
   deleteGame: async (id: string): Promise<void> => {
@@ -2314,7 +3420,7 @@ export const DB = {
 
   // Read current records and update the library + mounted caches atomically.
   // Never loop updateWorldbook with a captured React character snapshot.
-  mutateWorldbooks: async (ids: string[], updates: Partial<Worldbook> | null): Promise<{ books: Worldbook[]; characters: CharacterProfile[] }> => {
+  mutateWorldbooks: async (ids: string[], updates: Partial<Worldbook> | null | 'refreshMounts'): Promise<{ books: Worldbook[]; characters: CharacterProfile[] }> => {
       const db = await openDB();
       return new Promise((resolve, reject) => {
           const tx = db.transaction([STORE_WORLDBOOKS, STORE_CHARACTERS], 'readwrite');
@@ -2328,6 +3434,7 @@ export const DB = {
               for (const book of request.result as Worldbook[]) {
                   if (!targets.has(book.id)) continue;
                   if (updates === null) library.delete(book.id);
+                  else if (updates === 'refreshMounts') books.push(book);
                   else {
                       const next = { ...book, ...updates, id: book.id, createdAt: book.createdAt, updatedAt: Date.now() };
                       books.push(next);
@@ -2339,6 +3446,7 @@ export const DB = {
               chars.onsuccess = () => {
                   for (const char of chars.result as CharacterProfile[]) {
                       const mounted = char.mountedWorldbooks || [];
+                      if (updates === 'refreshMounts' && !mounted.some(entry => worldbookSwitchesDiffer(entry, replacements.get(entry.id)))) continue;
                       if (!mounted.some(book => updates === null ? targets.has(book.id) : replacements.has(book.id))) continue;
                       const next = { ...char, mountedWorldbooks: updates === null
                           ? mounted.filter(book => !targets.has(book.id))
@@ -2348,10 +3456,63 @@ export const DB = {
                   }
               };
           };
-          tx.oncomplete = () => resolve({ books, characters: changedCharacters });
+          tx.oncomplete = () => {
+              for (const char of changedCharacters) scheduleCharacterSafetySnapshot(SESSION_SPACE_ID, withoutRuntimeRecall(char));
+              resolve({ books, characters: changedCharacters });
+          };
           tx.onerror = () => reject(tx.error || new Error('世界书保存失败'));
           tx.onabort = () => reject(tx.error || new Error('世界书保存已撤销'));
       });
+  },
+
+  // 新增一条世界书并挂给一个角色：库和这个角色的挂载缓存在同一个事务里写，角色读的是事务里的最新一份。
+  // 角色不在了整笔不写，返回 null；否则返回改过的角色，调用方据此只把 mountedWorldbooks 并进内存。
+  addWorldbookMounted: async (book: Worldbook, charId: string): Promise<CharacterProfile | null> => {
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+          const tx = db.transaction([STORE_WORLDBOOKS, STORE_CHARACTERS], 'readwrite');
+          const charactersStore = tx.objectStore(STORE_CHARACTERS);
+          let changed = null as CharacterProfile | null;
+          const request = charactersStore.get(charId);
+          request.onsuccess = () => {
+              const char = request.result as CharacterProfile | undefined;
+              if (!char) return;
+              changed = { ...char, mountedWorldbooks: upsertMountedWorldbooks(char.mountedWorldbooks, [book]) };
+              tx.objectStore(STORE_WORLDBOOKS).put(book);
+              charactersStore.put(changed);
+          };
+          tx.oncomplete = () => {
+              if (changed) scheduleCharacterSafetySnapshot(SESSION_SPACE_ID, withoutRuntimeRecall(changed));
+              resolve(changed);
+          };
+          tx.onerror = () => reject(tx.error || new Error('世界书保存失败'));
+          tx.onabort = () => reject(tx.error || new Error('世界书保存已撤销'));
+      });
+  },
+
+  // At startup and after restore these two lists are already in memory. Only open a
+  // write transaction when a matching library entry and its mounted switches disagree.
+  repairMountedWorldbookSwitches: async (chars: CharacterProfile[], books: Worldbook[]): Promise<Map<string, CharacterProfile>> => {
+      const byId = new Map(books.map(book => [book.id, book]));
+      const stale = new Set<string>();
+      const candidates = new Set<string>();
+      for (const char of chars) {
+          for (const entry of char.mountedWorldbooks || []) {
+              if (worldbookSwitchesDiffer(entry, byId.get(entry.id))) {
+                  stale.add(entry.id);
+                  candidates.add(char.id);
+              }
+          }
+      }
+      if (!stale.size) return new Map<string, CharacterProfile>();
+      const refreshed = await DB.mutateWorldbooks([...stale], 'refreshMounts');
+      const current = new Map(refreshed.characters.map(char => [char.id, withoutRuntimeRecall(char)]));
+      // Another tab may already have repaired the row before our transaction.
+      for (const id of candidates) if (!current.has(id)) {
+          const char = await DB.getCharacter(id);
+          if (char) current.set(id, char);
+      }
+      return current;
   },
 
   // --- 见面 · 剧情剧场 ---
@@ -2441,6 +3602,123 @@ export const DB = {
       transaction.objectStore(STORE_STORY_THEATER_MASKS).delete(id);
   },
 
+  // ─── 自定义 App（docs/custom-apps.md「数据」）──────────────────
+  // 数据表的方法都只按传进来的 appId 取自己那一段，没有跨 App 读写的入口。
+
+  getCustomApps: async (): Promise<InstalledCustomApp[]> => {
+      const db = await openDB();
+      return requestResult(db.transaction(STORE_CUSTOM_APPS, 'readonly').objectStore(STORE_CUSTOM_APPS).getAll());
+  },
+
+  getCustomApp: async (id: string): Promise<InstalledCustomApp | undefined> => {
+      const db = await openDB();
+      return requestResult(db.transaction(STORE_CUSTOM_APPS, 'readonly').objectStore(STORE_CUSTOM_APPS).get(id));
+  },
+
+  saveCustomApp: async (app: InstalledCustomApp): Promise<void> => {
+      const db = await openDB();
+      const tx = db.transaction(STORE_CUSTOM_APPS, 'readwrite');
+      tx.objectStore(STORE_CUSTOM_APPS).put(app);
+      return transactionDone(tx, 'saveCustomApp');
+  },
+
+  /** 卸载：包、它的全部数据和写入记录在同一个事务里删，不会留下没有主人的数据。写进主应用的数据留着。 */
+  deleteCustomApp: async (id: string): Promise<void> => {
+      const db = await openDB();
+      const tx = db.transaction([STORE_CUSTOM_APPS, STORE_CUSTOM_APP_DATA, STORE_CUSTOM_APP_WRITES], 'readwrite');
+      tx.objectStore(STORE_CUSTOM_APPS).delete(id);
+      tx.objectStore(STORE_CUSTOM_APP_DATA).delete(customAppDataRange(id));
+      const cursorRequest = tx.objectStore(STORE_CUSTOM_APP_WRITES).index('appId').openCursor(IDBKeyRange.only(id));
+      cursorRequest.onsuccess = () => {
+          const cursor = cursorRequest.result;
+          if (!cursor) return;
+          cursor.delete();
+          cursor.continue();
+      };
+      return transactionDone(tx, 'deleteCustomApp');
+  },
+
+  saveCustomAppWrite: async (record: CustomAppWriteRecord): Promise<void> => {
+      const db = await openDB();
+      const tx = db.transaction(STORE_CUSTOM_APP_WRITES, 'readwrite');
+      tx.objectStore(STORE_CUSTOM_APP_WRITES).put(record);
+      return transactionDone(tx, 'saveCustomAppWrite');
+  },
+
+  getCustomAppWrite: async (id: string): Promise<CustomAppWriteRecord | undefined> => {
+      const db = await openDB();
+      return requestResult(db.transaction(STORE_CUSTOM_APP_WRITES, 'readonly').objectStore(STORE_CUSTOM_APP_WRITES).get(id));
+  },
+
+  getCustomAppWrites: async (appId: string): Promise<CustomAppWriteRecord[]> => {
+      const db = await openDB();
+      return requestResult(db.transaction(STORE_CUSTOM_APP_WRITES, 'readonly').objectStore(STORE_CUSTOM_APP_WRITES).index('appId').getAll(IDBKeyRange.only(appId)));
+  },
+
+  /** 在同一个事务里读出一笔写入记录、改完写回；记录不在就什么都不做，返回 false。 */
+  updateCustomAppWrite: async (id: string, change: (record: CustomAppWriteRecord) => CustomAppWriteRecord): Promise<boolean> => {
+      const db = await openDB();
+      const tx = db.transaction(STORE_CUSTOM_APP_WRITES, 'readwrite');
+      const store = tx.objectStore(STORE_CUSTOM_APP_WRITES);
+      let found = false;
+      const request = store.get(id);
+      request.onsuccess = () => {
+          if (!request.result) return;
+          found = true;
+          store.put(change(request.result));
+      };
+      await transactionDone(tx, 'updateCustomAppWrite');
+      return found;
+  },
+
+  getCustomAppData: async (appId: string, key: string): Promise<CustomAppDataRecord | undefined> => {
+      const db = await openDB();
+      return requestResult(db.transaction(STORE_CUSTOM_APP_DATA, 'readonly').objectStore(STORE_CUSTOM_APP_DATA).get([appId, key]));
+  },
+
+  putCustomAppData: async (record: CustomAppDataRecord): Promise<void> => {
+      const db = await openDB();
+      const tx = db.transaction(STORE_CUSTOM_APP_DATA, 'readwrite');
+      tx.objectStore(STORE_CUSTOM_APP_DATA).put(record);
+      return transactionDone(tx, 'putCustomAppData');
+  },
+
+  deleteCustomAppData: async (appId: string, key: string): Promise<void> => {
+      const db = await openDB();
+      const tx = db.transaction(STORE_CUSTOM_APP_DATA, 'readwrite');
+      tx.objectStore(STORE_CUSTOM_APP_DATA).delete([appId, key]);
+      return transactionDone(tx, 'deleteCustomAppData');
+  },
+
+  listCustomAppDataKeys: async (appId: string): Promise<string[]> => {
+      const db = await openDB();
+      const keys = await requestResult(db.transaction(STORE_CUSTOM_APP_DATA, 'readonly').objectStore(STORE_CUSTOM_APP_DATA).getAllKeys(customAppDataRange(appId)));
+      return keys.map(key => (key as [string, string])[1]);
+  },
+
+  clearCustomAppData: async (appId: string): Promise<void> => {
+      const db = await openDB();
+      const tx = db.transaction(STORE_CUSTOM_APP_DATA, 'readwrite');
+      tx.objectStore(STORE_CUSTOM_APP_DATA).delete(customAppDataRange(appId));
+      return transactionDone(tx, 'clearCustomAppData');
+  },
+
+  /** 这个 App 全部记录的 size 之和。用游标逐条累加，配额上限是几百 MB，不整段读进内存。 */
+  getCustomAppDataUsage: async (appId: string): Promise<number> => {
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+          let used = 0;
+          const request = db.transaction(STORE_CUSTOM_APP_DATA, 'readonly').objectStore(STORE_CUSTOM_APP_DATA).openCursor(customAppDataRange(appId));
+          request.onsuccess = () => {
+              const cursor = request.result;
+              if (!cursor) return resolve(used);
+              used += (cursor.value as CustomAppDataRecord).size;
+              cursor.continue();
+          };
+          request.onerror = () => reject(request.error);
+      });
+  },
+
   getAllNovels: async (): Promise<NovelBook[]> => {
       const db = await openDB();
       if (!db.objectStoreNames.contains(STORE_NOVELS)) return [];
@@ -2468,11 +3746,8 @@ export const DB = {
   // --- VR World 「彼方」 全局小说库 ---
   getVRLibraryCategories: async (): Promise<VRLibraryCategory[]> => {
       const db = await openDB();
-      return new Promise((resolve, reject) => {
-          const req = db.transaction(STORE_VR_SETTINGS, 'readonly').objectStore(STORE_VR_SETTINGS).get(VR_LIBRARY_RECORD);
-          req.onsuccess = () => resolve(req.result?.categories || []);
-          req.onerror = () => reject(req.error);
-      });
+      const rows = await readLocalCursor<{ categories?: VRLibraryCategory[] }>(db, STORE_VR_SETTINGS, { query: VR_LIBRARY_RECORD, limit: 1 });
+      return rows[0]?.categories || [];
   },
 
   editVRLibrary: async (edit: LibraryEdit): Promise<void> => {
@@ -2495,6 +3770,29 @@ export const DB = {
           novelRequest.onsuccess = apply;
           tx.oncomplete = () => resolve();
           tx.onerror = tx.onabort = () => reject(failure || tx.error || new Error('书库分类保存失败'));
+      });
+  },
+
+  getVRNovelSummaries: async (): Promise<import('../types').VRWorldNovelSummary[]> => {
+      const db = await openDB();
+      if (!db.objectStoreNames.contains(STORE_VR_NOVELS)) return [];
+      return readLocalCursor<import('../types').VRWorldNovelSummary>(db, STORE_VR_NOVELS, {
+          map: (book: VRWorldNovel) => {
+              if (!book || !Array.isArray(book.segments)) throw new Error('书库中有无法读取的旧书目，请保留备份后重试');
+              const { segments, ...metadata } = book;
+              return { ...metadata, segmentCount: segments.length };
+          },
+      });
+  },
+
+  getVRNovel: async (id: string): Promise<VRWorldNovel | undefined> => {
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE_VR_NOVELS, 'readonly');
+          const request = tx.objectStore(STORE_VR_NOVELS).get(id);
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+          tx.onabort = () => reject(tx.error || new Error('书籍读取中断'));
       });
   },
 
@@ -2551,14 +3849,71 @@ export const DB = {
 
   saveVRAnnotation: async (annotation: VRNovelAnnotation): Promise<void> => {
       const db = await openDB();
-      const transaction = db.transaction(STORE_VR_ANNOTATIONS, 'readwrite');
-      transaction.objectStore(STORE_VR_ANNOTATIONS).put(annotation);
+      return new Promise((resolve, reject) => {
+          const transaction = db.transaction(STORE_VR_ANNOTATIONS, 'readwrite');
+          transaction.objectStore(STORE_VR_ANNOTATIONS).put(annotation);
+          transaction.oncomplete = () => resolve();
+          transaction.onerror = () => reject(transaction.error);
+          transaction.onabort = () => reject(transaction.error || new Error('批注保存失败'));
+      });
   },
 
   deleteVRAnnotation: async (id: string): Promise<void> => {
+      await DB.editVRAnnotation(id, null);
+  },
+
+  /** 编辑或删除书内单条批注，并同步对应读书动态卡片的摘要与悬空回应引用。 */
+  editVRAnnotation: async (id: string, content: string | null): Promise<void> => {
+      const cleaned = content === null ? null : stripLeakedAttrs(content).trim();
+      if (cleaned !== null && !cleaned) throw new Error('批注内容不能为空');
       const db = await openDB();
-      const transaction = db.transaction(STORE_VR_ANNOTATIONS, 'readwrite');
-      transaction.objectStore(STORE_VR_ANNOTATIONS).delete(id);
+      if (!db.objectStoreNames.contains(STORE_VR_ANNOTATIONS)) return;
+      let touchedNovelId: string | undefined;
+      await new Promise<void>((resolve, reject) => {
+          const hasMsgStore = db.objectStoreNames.contains(STORE_MESSAGES);
+          const tx = db.transaction(
+              hasMsgStore ? [STORE_VR_ANNOTATIONS, STORE_MESSAGES] : [STORE_VR_ANNOTATIONS],
+              'readwrite',
+          );
+          const annStore = tx.objectStore(STORE_VR_ANNOTATIONS);
+          const msgStore = hasMsgStore ? tx.objectStore(STORE_MESSAGES) : null;
+          const getReq = annStore.get(id);
+          getReq.onsuccess = () => {
+              const before = getReq.result as VRNovelAnnotation | undefined;
+              if (!before) return;
+              touchedNovelId = before.novelId;
+              if (cleaned === null) {
+                  annStore.delete(id);
+                  const novelAnnsReq = annStore.index('novelId').getAll(before.novelId);
+                  novelAnnsReq.onsuccess = () => {
+                      const all = (novelAnnsReq.result || []) as VRNovelAnnotation[];
+                      for (const item of stripDanglingAnnotationTargets(all, new Set([id]))) {
+                          annStore.put(item);
+                      }
+                  };
+              } else {
+                  annStore.put({ ...before, content: cleaned });
+              }
+
+              if (msgStore && msgStore.indexNames.contains('charId_type')) {
+                  const cardsReq = msgStore.index('charId_type').getAll(IDBKeyRange.only([before.authorId, 'vr_card']));
+                  cardsReq.onsuccess = () => {
+                      for (const card of (cardsReq.result || []) as Message[]) {
+                          const updatedCard = syncAnnotationToLibraryCard(card, before, cleaned);
+                          if (updatedCard) msgStore.put(updatedCard);
+                      }
+                  };
+              }
+          };
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error || new Error('批注保存失败'));
+          tx.onabort = () => reject(tx.error || new Error('批注保存已取消'));
+      });
+      if (touchedNovelId && typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent(VR_ANNOTATIONS_UPDATED, {
+              detail: { novelIds: [touchedNovelId], annotationId: id },
+          }));
+      }
   },
 
   // --- 捏脸系统自定义部件 ---
@@ -2655,6 +4010,30 @@ export const DB = {
       transaction.objectStore(STORE_VR_GUESTBOOK).put({ id: 'board', messages: [], updatedAt: Date.now() });
   },
 
+  /** Edit/delete against the latest board, without replacing concurrent posts. */
+  editVRGuestbookMessage: async (id: string, content: string | null): Promise<void> => {
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE_VR_GUESTBOOK, 'readwrite');
+          const store = tx.objectStore(STORE_VR_GUESTBOOK);
+          const request = store.get('board');
+          request.onsuccess = () => {
+              const board = request.result as VRGuestbookState | undefined;
+              if (!board) return;
+              const messages = content === null
+                  ? board.messages.filter(m => m.id !== id)
+                  : board.messages.map(m => m.id === id ? { ...m, content } : m);
+              store.put({ ...board, messages, updatedAt: Date.now() });
+          };
+          tx.oncomplete = () => {
+              if (typeof window !== 'undefined') window.dispatchEvent(new Event('vr-guestbook-updated'));
+              resolve();
+          };
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error);
+      });
+  },
+
   // --- 剧院·投稿剧本库 ---
   getVRScripts: async (): Promise<VRScript[]> => {
       const db = await openDB();
@@ -2716,12 +4095,8 @@ export const DB = {
   getVRLetters: async (): Promise<VRLetter[]> => {
       const db = await openDB();
       if (!db.objectStoreNames.contains(STORE_VR_LETTERS)) return [];
-      return new Promise((resolve, reject) => {
-          const transaction = db.transaction(STORE_VR_LETTERS, 'readonly');
-          const request = transaction.objectStore(STORE_VR_LETTERS).getAll();
-          request.onsuccess = () => resolve((request.result || []).sort((a: VRLetter, b: VRLetter) => b.createdAt - a.createdAt));
-          request.onerror = () => reject(request.error);
-      });
+      const letters = await readLocalCursor<VRLetter>(db, STORE_VR_LETTERS);
+      return letters.sort((a, b) => b.createdAt - a.createdAt);
   },
 
   saveVRLetter: async (letter: VRLetter): Promise<void> => {
@@ -2961,6 +4336,28 @@ export const DB = {
   },
 
   appendApiCallLog: async (entry: any): Promise<void> => {
+      return DB.updateApiCallLog(cur => {
+          const duplicateIndex = cur.findIndex(e => e?.id && e.id === entry?.id);
+          if (duplicateIndex < 0) return [entry, ...cur];
+          const existing = cur[duplicateIndex];
+          // A delayed pending/legacy aggregate must not overwrite an already split model call.
+          const metadataKeys = ['appId', 'appName', 'charId', 'charName', 'model', 'baseUrl', 'presetName', 'promptBreakdown'];
+          const defined = Object.fromEntries(Object.entries(entry || {}).filter(([key, value]) =>
+              value !== undefined && (existing.cloudCallIndex == null || entry.cloudCallIndex != null || metadataKeys.includes(key))));
+          cur[duplicateIndex] = { ...existing, ...defined, id: existing.id };
+          if (existing.cloudCallIndex === 1 && entry.cloudCallIndex == null) {
+              // Pending registration can finish after a very fast cloud response. Its local API
+              // attribution belongs to every request, but the captured input belongs only to #1.
+              const { promptBreakdown: _firstInput, ...attribution } = defined;
+              cur = cur.map(e => e.id?.startsWith(`${existing.id}:call:`)
+                  ? { ...e, ...attribution } : e);
+          }
+          return cur;
+      });
+  },
+
+  /** Atomic mutation also lets cloud round logs replace their pending aggregate in one write. */
+  updateApiCallLog: async (update: (entries: any[]) => any[]): Promise<void> => {
       const db = await openDB();
       if (!db.objectStoreNames.contains(STORE_API_CALL_LOG)) return;
       // 必须在同一个 readwrite 事务里完成“读 → 合并/去重 → 写”。
@@ -2971,25 +4368,16 @@ export const DB = {
           const store = tx.objectStore(STORE_API_CALL_LOG);
           const req = store.get('log');
           req.onsuccess = () => {
-              const cur: any[] = req.result?.entries ?? [];
-              const duplicateIndex = cur.findIndex((e) => e?.id && e.id === entry?.id);
-              if (duplicateIndex >= 0) {
-                  // 显式 safeFetch 记录和全局 clone 兜底可能先后抵达；合并非空字段，
-                  // 既不重复计费，也能让后到的 usage/backendModel 补齐早到的简版记录。
-                  const existing = cur[duplicateIndex];
-                  const defined = Object.fromEntries(
-                      Object.entries(entry || {}).filter(([, value]) => value !== undefined),
-                  );
-                  cur[duplicateIndex] = { ...existing, ...defined, id: existing.id };
-              } else {
-                  cur.unshift(entry);
-              }
+              let cur: any[];
+              try { cur = update(req.result?.entries ?? []); }
+              catch { tx.abort(); return; }
               const cutoff = Date.now() - API_CALL_LOG_MAX_AGE_MS;
               const pruned = cur
                   .filter((e) => (e?.timestamp ?? 0) > cutoff)
                   .sort((a, b) => (b?.timestamp ?? 0) - (a?.timestamp ?? 0))
                   .slice(0, API_CALL_LOG_MAX_ENTRIES);
               store.put({ id: 'log', entries: pruned });
+              store.put({ id: API_USAGE_DAILY_ID, days: apiUsageByDay(pruned) });
           };
           req.onerror = () => tx.abort();
           tx.oncomplete = () => resolve();
@@ -3004,6 +4392,7 @@ export const DB = {
       return new Promise((resolve, reject) => {
           const tx = db.transaction(STORE_API_CALL_LOG, 'readwrite');
           tx.objectStore(STORE_API_CALL_LOG).put({ id: 'log', entries: [] });
+          tx.objectStore(STORE_API_CALL_LOG).put({ id: API_USAGE_DAILY_ID, days: {} });
           tx.oncomplete = () => resolve();
           tx.onerror = () => reject(tx.error || new Error('clearApiCallLog transaction failed'));
           tx.onabort = () => reject(tx.error || new Error('clearApiCallLog transaction aborted'));
@@ -3245,36 +4634,17 @@ export const DB = {
   },
 
   /**
-   * 在单个 readonly 事务里用游标逐条同步消费整表。onItem 不能返回 Promise；每次 cursor
-   * success 都只持有当前记录，适合边剥图边写备份分片，同时保留 getAll 的单事务快照语义。
+   * 在同一个只读事务中逐条消费。分片写入可以返回 Promise，完成后才继续读下一行。
    */
   streamRawStoreData: async (
       storeName: string,
-      onItem: (item: any) => void,
+      onItem: (item: any) => unknown,
+      acceptKey?: (key: IDBValidKey) => boolean,
   ): Promise<void> => {
       const db = await openDB();
       if (!db.objectStoreNames.contains(storeName)) return;
-      return new Promise((resolve, reject) => {
-          const tx = db.transaction(storeName, 'readonly');
-          const req = tx.objectStore(storeName).openCursor();
-          let callbackError: unknown;
-
-          req.onsuccess = () => {
-              const cursor = req.result;
-              if (!cursor || callbackError) return;
-              try {
-                  onItem(cursor.value);
-                  cursor.continue();
-              } catch (error) {
-                  callbackError = error;
-                  try { tx.abort(); } catch { /* transaction may already be closing */ }
-              }
-          };
-          req.onerror = () => reject(req.error || tx.error || new Error('streamRawStoreData cursor failed'));
-          tx.oncomplete = () => resolve();
-          tx.onerror = () => reject(callbackError || tx.error || new Error('streamRawStoreData tx failed'));
-          tx.onabort = () => reject(callbackError || tx.error || new Error('streamRawStoreData tx aborted'));
-      });
+      const snapshot = openBackupReadSnapshot(db, [storeName]);
+      try { await snapshot.scan(storeName, onItem, acceptKey); } finally { await snapshot.close(); }
   },
 
   /**
@@ -3339,7 +4709,9 @@ export const DB = {
   exportFullData: async (
       options: { includeBackendConnection?: boolean } = {},
   ): Promise<Partial<FullBackupData>> => {
+      await migrateLegacyWhiteboxPresets(DB);
       const db = await openDB();
+      await ensureStoryTimelineRepair(db);
       
       const getAllFromStore = (storeName: string): Promise<any[]> => {
           if (!db.objectStoreNames.contains(storeName)) {
@@ -3354,7 +4726,7 @@ export const DB = {
           });
       };
 
-      const [characters, characterGroups, messages, themes, emojis, emojiCategories, assets, galleryImages, userProfiles, diaries, tasks, anniversaries, roomTodos, roomNotes, groups, journalStickers, socialPosts, courses, games, worldbooks, storyTheaters, storyTheaterPresets, storyTheaterMasks, novels, bankTx, bankData, xhsActivities, xhsOwnedPosts, xhsStockImages, songs, quizzes, guidebookSessions, scheduledMessages, lifeSimStates, handbooks, trackers, trackerEntries, hotNewsSnapshots, vrNovels, vrAnnotations, customCreatorParts, vrMusic, vrGuestbook, vrScripts, vrStagedPlays, vrPresets, vrLetters, vrSettings, worlds, worldEpisodes, lifeRecords, medPlans, lifeRecordSettings] = await Promise.all([
+      const [characters, characterGroups, messages, themes, emojis, emojiCategories, assets, galleryImages, userProfiles, diaries, tasks, anniversaries, roomTodos, roomNotes, groups, journalStickers, socialPosts, courses, games, worldbooks, storyTheaters, storyTheaterPresets, storyTheaterMasks, novels, bankTx, bankData, xhsActivities, xhsOwnedPosts, xhsStockImages, songs, quizzes, guidebookSessions, scheduledMessages, lifeSimStates, handbooks, trackers, trackerEntries, hotNewsSnapshots, vrNovels, vrAnnotations, customCreatorParts, vrMusic, vrGuestbook, vrScripts, vrStagedPlays, vrPresets, vrLetters, vrSettings, worlds, worldEpisodes, lifeRecords, medPlans, lifeRecordSettings, customApps, customAppData, customAppWrites, workoutRoutines] = await Promise.all([
           getAllFromStore(STORE_CHARACTERS),
           getAllFromStore(STORE_CHAR_GROUPS),
           getAllFromStore(STORE_MESSAGES),
@@ -3408,19 +4780,22 @@ export const DB = {
           getAllFromStore(STORE_LIFE_RECORDS),
           getAllFromStore(STORE_MED_PLANS),
           getAllFromStore(STORE_LIFE_SETTINGS),
+          getAllFromStore(STORE_CUSTOM_APPS),
+          getAllFromStore(STORE_CUSTOM_APP_DATA),
+          getAllFromStore(STORE_CUSTOM_APP_WRITES),
+          getAllFromStore(STORE_WORKOUT_ROUTINES),
       ]);
 
-      const userProfile = userProfiles.length > 0 ? {
-          name: userProfiles[0].name,
-          avatar: userProfiles[0].avatar,
-          bio: userProfiles[0].bio
-      } : undefined;
+      // Personal backups retain the whole profile, including Chibi/3D slots.
+      // Sharing-card privacy filtering must not be applied to a device backup.
+      const userProfile = userProfiles.length > 0 ? { ...userProfiles[0] } : undefined;
+      if (userProfile) delete userProfile.id;
 
       const mainState = bankData.find((d: any) => d.id === 'main_state');
       const dollhouseRecord = bankData.find((d: any) => d.id === 'dollhouse_state');
 
       return {
-          characters, characterGroups, messages, customThemes: themes, savedEmojis: emojis, emojiCategories, assets, galleryImages, userProfile, diaries, tasks, anniversaries, roomTodos, roomNotes, groups, savedJournalStickers: journalStickers, socialPosts, courses, games, worldbooks, storyTheaters, storyTheaterPresets, storyTheaterMasks, novels,
+          characters, characterGroups, messages, customThemes: themes, savedEmojis: emojis, emojiCategories, assets: assets.map(withoutPetObservation), galleryImages, userProfile, diaries, tasks, anniversaries, roomTodos, roomNotes, groups, savedJournalStickers: journalStickers, socialPosts, courses, games, worldbooks, storyTheaters, storyTheaterPresets, storyTheaterMasks, novels,
           bankState: mainState ? { ...mainState, id: undefined } : undefined,
           bankDollhouse: dollhouseRecord?.data || undefined,
           bankTransactions: bankTx,
@@ -3438,6 +4813,7 @@ export const DB = {
           lifeRecords,
           medPlans,
           lifeRecordSettings,
+          workoutRoutines,
           hotNewsSnapshots,
           vrNovels,
           vrAnnotations,
@@ -3453,11 +4829,19 @@ export const DB = {
           vrSignal: exportSignalLocal(),         // 信号坠落处本机记录（句子归属「你·角色」+ 反复用清单，存 localStorage）
           worlds,
           worldEpisodes,
+          customApps,
+          customAppData,
+          customAppWrites,
           worldHomeLocal: exportWorldHomeLocal(), // 家园本机配置：全局 API + 文风收藏（存 localStorage）
           luckinLocal: exportLuckinLocal(),       // 瑞幸 token + 启用状态（存 localStorage）
           mcdLocal: exportMcdLocal(),             // 麦当劳 token + 启用状态（存 localStorage）
+          home3DLocal: exportHome3DLocal(),
           mcpLocal: exportMcpLocal(),             // 通用 MCP 服务器配置（存 localStorage）
           amsg2GlobalConfig: await exportAmsg2GlobalConfig(options), // 主动消息 2.0 全局配置（存独立的 ActiveMsg 库；后端连接默认不带走）
+          userLocationSettings: exportUserLocationSettings(),
+          chatSubtitleByChar: exportSubtitleSettings(),
+          beautyAuthorLocal: exportBeautyAuthorBackup(),
+          beautyPreferences: exportBeautyPreferences(),
           desktopSkinLocal: await exportDesktopSkinLocal(), // 桌面皮肤：界面配色 + 看板 banner（看板图令牌解析为 data URL）
       };
   },
@@ -3466,6 +4850,8 @@ export const DB = {
       data: FullBackupData,
       options: {
           beforeWrite?: (root: any, label: string) => Promise<void>;
+          beforeWriteOnlyForLegacyPictures?: boolean;
+          backupAssetSize?: (path: string) => number | undefined;
           onProgress?: (progress: {
               label: string;
               stage: 'start' | 'items' | 'done';
@@ -3482,6 +4868,7 @@ export const DB = {
       } = {}
   ): Promise<void> => {
       const db = await openDB();
+      invalidateStoryTimelineRepair(db);
       
       const availableStores = [
           STORE_CHARACTERS, STORE_CHAR_GROUPS, STORE_MESSAGES, STORE_THEMES, STORE_EMOJIS, STORE_EMOJI_CATEGORIES,
@@ -3501,12 +4888,14 @@ export const DB = {
           STORE_LIFE_RECORDS,
           STORE_MED_PLANS,
           STORE_LIFE_SETTINGS,
+          STORE_WORKOUT_ROUTINES,
           STORE_HOTNEWS,
           STORE_VR_NOVELS, STORE_VR_ANNOTATIONS, STORE_CC_PARTS, STORE_VR_MUSIC, STORE_VR_GUESTBOOK, STORE_VR_SCRIPTS, STORE_VR_PLAYS, STORE_VR_PRESETS, STORE_VR_LETTERS, STORE_VR_SETTINGS,
           STORE_WORLDS, STORE_WORLD_EPISODES,
           'memory_nodes', 'memory_vectors', 'memory_links', 'topic_boxes', 'anticipations', 'event_boxes',
           'room_plates', 'digest_reports',
-          'memory_batches', 'pixel_home_assets', 'pixel_home_layouts'
+          'memory_batches', 'pixel_home_assets', 'pixel_home_layouts',
+          STORE_CUSTOM_APPS, STORE_CUSTOM_APP_DATA, STORE_CUSTOM_APP_WRITES,
       ].filter(name => db.objectStoreNames.contains(name));
 
       const hasStore = (storeName: string) => availableStores.includes(storeName);
@@ -3541,14 +4930,33 @@ export const DB = {
           });
       };
 
+      const mediaOnly = isMediaOnlyBackup(data);
+      // Reject a broken privacy circle before writing any restored data; never silently drop protection.
+      const userLocationSettings = !mediaOnly && data.userLocationSettings !== undefined
+          ? validateUserLocationConfig(data.userLocationSettings) : undefined;
+      // Older media archives included entire text records from assets. Recover
+      // their pictures only; never roll a user's current history back with them.
+      if (mediaOnly && !data.friendFeedMedia) {
+          const legacy = data.friendFeed ?? (await readBackupField(data.assets))?.find(a => a.id === 'friend_feed_v1')?.data;
+          if (legacy) {
+              const { parseFriendFeed } = await import('./friendFeed');
+              data.friendFeedMedia = collectFriendFeedMedia(parseFriendFeed(typeof legacy === 'string' ? legacy : JSON.stringify(legacy)));
+          }
+      }
       const plannedSections = [
+          userLocationSettings !== undefined,
+          !mediaOnly && data.chatSubtitleByChar !== undefined,
           data.characters !== undefined || data.mediaAssets !== undefined,
           data.characterGroups !== undefined,
           data.messages !== undefined,
           data.customThemes !== undefined,
           data.savedEmojis !== undefined,
-          data.emojiCategories !== undefined,
+          !mediaOnly && data.emojiCategories !== undefined,
           data.assets !== undefined,
+          data.friendFeed !== undefined && !mediaOnly,
+          data.activityTextAssets !== undefined && !mediaOnly,
+          data.helpDeskHistory !== undefined && !mediaOnly,
+          data.friendFeedMedia !== undefined,
           data.savedJournalStickers !== undefined,
           data.galleryImages !== undefined,
           data.diaries !== undefined,
@@ -3565,13 +4973,14 @@ export const DB = {
           data.storyTheaterPresets !== undefined,
           data.storyTheaterMasks !== undefined,
           data.novels !== undefined,
-          data.songs !== undefined,
+          !mediaOnly && data.songs !== undefined,
           data.quizSessions !== undefined,
           data.guidebookSessions !== undefined,
           data.scheduledMessages !== undefined,
           data.lifeSimState !== undefined,
           data.bankTransactions !== undefined,
           data.xhsActivities !== undefined,
+          data.xhsOwnedPosts !== undefined,
           data.xhsStockImages !== undefined,
           data.memoryNodes !== undefined,
           data.memoryVectors !== undefined,
@@ -3589,6 +4998,7 @@ export const DB = {
           data.lifeRecords !== undefined,
           data.medPlans !== undefined,
           data.lifeRecordSettings !== undefined,
+          data.workoutRoutines !== undefined,
           data.hotNewsSnapshots !== undefined,
           data.vrNovels !== undefined,
           data.vrAnnotations !== undefined,
@@ -3603,11 +5013,16 @@ export const DB = {
           data.worlds !== undefined,
           data.worldEpisodes !== undefined,
           (data as any).worldHomeLocal !== undefined,
+          data.home3DLocal !== undefined,
           (data as any).luckinLocal !== undefined,
           (data as any).mcdLocal !== undefined,
           data.pixelHomeAssets !== undefined,
           data.pixelHomeLayouts !== undefined,
-          data.userProfile !== undefined,
+          !mediaOnly && data.customApps !== undefined,
+          !mediaOnly && data.customAppData !== undefined,
+          !mediaOnly && data.customAppWrites !== undefined,
+          data.customAppIcons !== undefined,
+          data.userProfile !== undefined || (mediaOnly && data.userProfileMedia !== undefined),
           data.bankState !== undefined || data.bankDollhouse !== undefined,
       ];
       const sectionTotal = Math.max(1, plannedSections.filter(Boolean).length);
@@ -3654,32 +5069,69 @@ export const DB = {
           });
       };
 
+      // 分片包里的字段先是占位，轮到这一段才读进 data，处理完照旧置空，同一时刻只有一个字段在内存里。
+      const loaded = async <T,>(value: T): Promise<T> => {
+          const pending = pendingBackupField(value);
+          return pending ? ((data as any)[pending.field] = await pending.read()) as T : value;
+      };
+
       const putItems = async (
           storeName: string,
           items: any[] | undefined | null,
           label: string,
-          restoreAssets = true
+          restoreAssets = true,
+          previous = 0,
+          reportTotal = items?.length ?? 0,
+          replace = false,
       ) => {
-          if (!hasStore(storeName) || !items || items.length === 0) return;
+          if (!hasStore(storeName) || !items) return;
+          items = await loaded(items);
+          let clearOnCommit = replace;
 
-          const CHUNK_SIZE = 50;
+          // Large media can expand into data URLs. Plain tables need fewer disk commits.
+          const CHUNK_SIZE = restoreAssets ? 50 : 512;
           const total = items.length;
-          for (let i = 0; i < total; i += CHUNK_SIZE) {
-              const end = Math.min(i + CHUNK_SIZE, total);
+          for (let next = 0; next < total;) {
+              const i = next;
+              let end = Math.min(i + CHUNK_SIZE, total);
+              if (!restoreAssets || storeName === STORE_GALLERY) {
+                  let bytes = 0;
+                  for (let pos = i; pos < end; pos++) {
+                      // Older albums expand short ZIP paths into full data URLs.
+                      // Count the expanded UTF-16 payload before opening any image.
+                      const url = storeName === STORE_GALLERY && items[pos]?.url;
+                      const fileBytes = typeof url === 'string' && url.startsWith('assets/')
+                          ? options.backupAssetSize?.(url) ?? Infinity : 0;
+                      const size = 2 * approxRecordBytes(items[pos]) + 8 * Math.ceil(fileBytes / 3);
+                      if (pos > i && bytes + size > PAGE_BYTE_BUDGET) { end = pos; break; }
+                      bytes += size;
+                  }
+              }
+              next = end;
               const chunk = items.slice(i, end).filter(Boolean);
               if (chunk.length === 0) {
-                  report(label, 'items', end, total);
+                  report(label, 'items', previous + end, reportTotal);
                   continue;
               }
               await beforeWrite(chunk, label, restoreAssets);
-              await withStore(storeName, store => {
-                  chunk.forEach(item => store.put(item));
-              });
+              if (mediaOnly && storeName === STORE_MESSAGES) {
+                  await restoreMessageMedia(db, chunk);
+              } else if (mediaOnly && storeName === STORE_GALLERY) {
+                  await restoreGalleryMedia(db, chunk);
+              } else await writeBackupPage(db, storeName, chunk, clearOnCommit);
+              clearOnCommit = false;
+              if (storeName === STORE_CHARACTERS) {
+                  for (const char of chunk) {
+                      if (replace) await writeCharacterSafetySnapshotNow(SESSION_SPACE_ID, withoutRuntimeRecall(char), Date.now(), true);
+                      else scheduleCharacterSafetySnapshot(SESSION_SPACE_ID, withoutRuntimeRecall(char));
+                  }
+              }
               for (let j = i; j < end; j++) {
                   (items as any[])[j] = undefined;
               }
-              report(label, 'items', end, total);
+              report(label, 'items', previous + end, reportTotal);
           }
+          if (clearOnCommit) await clearStore(storeName);
       };
 
       const clearAndAdd = async (
@@ -3689,8 +5141,34 @@ export const DB = {
           restoreAssets = true
       ) => {
           if (!hasStore(storeName) || items === undefined || items === null) return;
-          await clearStore(storeName);
-          await putItems(storeName, items, label, restoreAssets);
+          const pending = pendingBackupField(items);
+          const pages = pending?.pages;
+          if (storeName === 'memory_nodes' || storeName === 'memory_links' || (storeName === 'memory_vectors' && pages)) {
+              // A v1 JSON file is already in memory. Never put it through the generic
+              // 50-row/media loop; retain its original order and duplicate-key semantics.
+              const records = pages ? items : await loaded(items);
+              async function* arrayPages() {
+                  for (let i = 0; i < records.length; i += 1024) yield records.slice(i, i + 1024);
+              }
+              await restoreBackupTablePages(db, storeName, pages ? pages() : arrayPages(), pending?.orderedRows === true,
+                  done => report(label, 'items', done, records.length));
+              return;
+          }
+          if (pages) {
+              const total = items.length;
+              let first = true;
+              let written = 0;
+              for await (const page of pages()) {
+                  await writeBackupPage(db, storeName, page, first, done => report(label, 'items', written + done, total));
+                  first = false;
+                  written += page.length;
+                  report(label, 'items', written, total);
+              }
+              if (first) await clearStore(storeName);
+              return;
+          }
+          items = await loaded(items); // 先读到手再清表，读失败时旧数据还在
+          await putItems(storeName, items, label, restoreAssets, 0, items.length, true);
       };
 
       const mergeStore = async (
@@ -3706,6 +5184,7 @@ export const DB = {
       const applyMediaToChar = (c: CharacterProfile, media: NonNullable<FullBackupData['mediaAssets']>[number]): CharacterProfile => {
           return {
               ...c,
+              ...(c.chibiStudio?.vectorPet && {chibiStudio:{...c.chibiStudio,vectorPet:restorePetMedia(c.chibiStudio.vectorPet,media.vectorPet)}}),
               avatar: media.avatar || c.avatar,
               companionAvatar: media.companionAvatar || c.companionAvatar,
               companionTouchSettings: media.companionTouchSettings || c.companionTouchSettings,
@@ -3716,6 +5195,7 @@ export const DB = {
               spriteConfig: media.spriteConfig || c.spriteConfig,
               chatBackground: media.backgrounds?.chat || c.chatBackground,
               dateBackground: media.backgrounds?.date || c.dateBackground,
+              dateEntryBackground: media.backgrounds?.dateEntry ?? c.dateEntryBackground,
               roomConfig: c.roomConfig ? {
                   ...c.roomConfig,
                   wallImage: media.backgrounds?.roomWall || c.roomConfig.wallImage,
@@ -3724,14 +5204,17 @@ export const DB = {
                       const img = media.roomItems?.[item.id];
                       return img ? { ...item, image: img } : item;
                   })
-              } : c.roomConfig
+              } : c.roomConfig,
+              ...restoreDecorationMedia(media.decoration),
           } as CharacterProfile;
       };
 
-      const hasCharacterBackup = Array.isArray(data.characters);
+      const hasCharacterBackup = !mediaOnly && Array.isArray(data.characters);
 
       await runSection('角色资料', data.characters !== undefined || data.mediaAssets !== undefined, async () => {
-          if (data.characters) {
+          await loaded(data.characters);
+          await loaded(data.mediaAssets);
+          if (hasCharacterBackup && data.characters) {
               if (data.mediaAssets) {
                   await beforeWrite(data.mediaAssets, '角色媒体', true);
                   const mediaAssets = data.mediaAssets;
@@ -3740,7 +5223,9 @@ export const DB = {
                       return media ? applyMediaToChar(c, media) : c;
                   });
               }
+              const restoredIds = new Set<string>(data.characters.filter(Boolean).map(char => char.id));
               await clearAndAdd(STORE_CHARACTERS, data.characters, '角色资料', true);
+              await deleteSpaceSafetySnapshots(SESSION_SPACE_ID, restoredIds);
           } else if (data.mediaAssets && hasStore(STORE_CHARACTERS)) {
               await beforeWrite(data.mediaAssets, '角色媒体', true);
               const mediaAssets = data.mediaAssets;
@@ -3764,12 +5249,33 @@ export const DB = {
 
       await runSection('聊天记录', data.messages !== undefined, async () => {
           if (!hasStore(STORE_MESSAGES)) return;
-          const isPatchMode = !hasCharacterBackup;
-          if (!isPatchMode) {
-              await clearStore(STORE_MESSAGES);
+          try {
+              const isPatchMode = !hasCharacterBackup;
+              const total = data.messages?.length ?? 0;
+              const pending = pendingBackupField(data.messages);
+              const source = pending?.pages
+                  ? { pages: pending.pages, orderedRows: pending.orderedRows }
+                  : await openLegacyMessageRows(await loaded(data.messages) || []);
+              const batches = prepareMessageBatches(source.pages(),
+                  mediaOnly ? undefined : batch => beforeWrite(batch, '聊天记录', true),
+                  options.beforeWriteOnlyForLegacyPictures, options.backupAssetSize);
+              if (!isPatchMode) {
+                  await restoreBackupTablePages(db, STORE_MESSAGES, batches, source.orderedRows === true,
+                      n => report('聊天记录', 'items', n, total));
+              } else {
+                  let done = 0;
+                  for await (const batch of batches) {
+                      if (mediaOnly) await putItems(STORE_MESSAGES, batch, '聊天记录', true, done, total);
+                      else await writeBackupPage(db, STORE_MESSAGES, batch);
+                      done += batch.length;
+                      report('聊天记录', 'items', done, total);
+                  }
+              }
+              data.messages = undefined as any;
+          } finally {
+              // 分批导入中途失败也可能已覆盖旧记录；中途读取建立的缓存必须作废。
+              invalidateStoryTimelineRepair(db);
           }
-          await putItems(STORE_MESSAGES, data.messages || [], '聊天记录', true);
-          data.messages = undefined as any;
       }, data.messages?.length || 0);
 
       await runSection('聊天主题', data.customThemes !== undefined, async () => {
@@ -3777,24 +5283,107 @@ export const DB = {
           data.customThemes = undefined as any;
       }, data.customThemes?.length || 0);
       await runSection('表情包', data.savedEmojis !== undefined, async () => {
-          await mergeStore(STORE_EMOJIS, data.savedEmojis, '表情包', true);
+          if (mediaOnly) {
+              const rows = (await loaded(data.savedEmojis)) || [];
+              await beforeWrite(rows, '表情包', true);
+              await withStore(STORE_EMOJIS, store => {
+                  for (const row of rows) {
+                      const read = store.get(row.name);
+                      read.onsuccess = () => { const next = patchEmojiOriginal(read.result,row); if (next) store.put(next); };
+                  }
+              });
+          } else await mergeStore(STORE_EMOJIS, data.savedEmojis, '表情包', true);
           data.savedEmojis = undefined as any;
       }, data.savedEmojis?.length || 0);
-      await runSection('表情分类', data.emojiCategories !== undefined, async () => {
+      await runSection('表情分类', !mediaOnly && data.emojiCategories !== undefined, async () => {
           await mergeStore(STORE_EMOJI_CATEGORIES, data.emojiCategories, '表情分类', false);
           data.emojiCategories = undefined as any;
       }, data.emojiCategories?.length || 0);
       await runSection('系统资源', data.assets !== undefined, async () => {
-          await clearAndAdd(STORE_ASSETS, data.assets || [], '系统资源', true);
+          await loaded(data.assets);
+          if (mediaOnly) {
+              const history = data.assets?.find(a => a.id === HELP_HISTORY_KEY);
+              if (history) await withStore(STORE_ASSETS, store => {
+                  const current = store.get(HELP_HISTORY_KEY);
+                  current.onsuccess = () => {
+                      if (current.result) store.put({ id: HELP_HISTORY_KEY, data: restoreHelpMedia(current.result.data, history.data) });
+                  };
+              });
+              const images = (data.assets || []).filter(a => closetPictureOwner(a.id));
+              // The ZIP contains assets/* paths. Expand only one small batch, before
+              // opening its transaction, without retaining decoded pictures in data.assets.
+              for (let i = 0; i < images.length; i += 50) {
+                  const batch = images.slice(i, i + 50).map(row => ({ ...row }));
+                  await beforeWrite(batch, '系统资源', true);
+                  await withStore(STORE_ASSETS, store => {
+                      for (const image of batch) {
+                          if (typeof image.data !== 'string' || image.data.startsWith('assets/')) continue;
+                          const parent = store.get(closetPictureOwner(image.id)!);
+                          parent.onsuccess = () => { if (parent.result) store.put(image); };
+                      }
+                  });
+              }
+              await mergeStore(STORE_ASSETS, (data.assets || []).filter(a => a.id !== HELP_HISTORY_KEY && !isActivityTextAsset(a.id) && !closetPictureOwner(a.id)), '系统资源', true);
+          } else await clearAndAdd(STORE_ASSETS, (data.assets || []).map(withoutPetObservation), '系统资源', true);
           data.assets = undefined as any;
       }, data.assets?.length || 0);
+      await runSection('客服咨询记录', data.helpDeskHistory !== undefined && !mediaOnly, async () => {
+          await DB.saveAssetRaw(HELP_HISTORY_KEY, helpTextHistory(data.helpDeskHistory!));
+      });
+      await runSection('活动文字记录', data.activityTextAssets !== undefined && !mediaOnly, async () => {
+          const records = (await loaded(data.activityTextAssets))!;
+          // 旧版纯文字备份把字体库也放在这一节，照样收下；字体不算这一节的子集，不会因此删掉本机已有的字体。
+          if (!Array.isArray(records) || records.some(a => !a || typeof a.id !== 'string'
+              || !(isActivityTextAsset(a.id) || isFontLibraryAsset(a.id)) || a.id === 'friend_feed_v1' || typeof a.data !== 'string')) {
+              throw new Error('活动文字备份格式不正确');
+          }
+          // A present section replaces its own subset, including an empty one.
+          // Other assets (pictures, themes, and the separately restored feed) survive.
+          await withStore(STORE_ASSETS, store => {
+              const keys = store.getAllKeys();
+              keys.onsuccess = () => {
+                  for (const key of keys.result) if (typeof key === 'string' && key !== 'friend_feed_v1' && isActivityTextAsset(key)) store.delete(key);
+                  for (const item of records) store.put(withoutPetObservation(item));
+              };
+          });
+          data.activityTextAssets = undefined;
+      });
+      await runSection('好友圈', data.friendFeed !== undefined && !mediaOnly, async () => {
+          const {FRIEND_FEED_KEY, parseFriendFeed} = await import('./friendFeed');
+          const state = parseFriendFeed(JSON.stringify(data.friendFeed));
+          await DB.saveAsset(FRIEND_FEED_KEY, JSON.stringify(state));
+      });
+      await runSection('哔哔图片', data.friendFeedMedia !== undefined, async () => {
+          const { FRIEND_FEED_KEY, parseFriendFeed } = await import('./friendFeed');
+          const current = parseFriendFeed(await DB.getAsset(FRIEND_FEED_KEY));
+          const state = applyFriendFeedMedia(current, data.friendFeedMedia!);
+          await DB.saveAsset(FRIEND_FEED_KEY, JSON.stringify(state));
+          data.friendFeedMedia = undefined;
+      });
+      await runSection('聊天收藏', data.contentFavoritesIndex != null, async () => {
+          await DB.saveAssetRaw('content_favorites_index_v1', await readBackupField(data.contentFavoritesIndex)); // 旧版索引是裸数组，会被分片
+      });
       await runSection('日记贴纸', data.savedJournalStickers !== undefined, async () => {
           await mergeStore(STORE_JOURNAL_STICKERS, data.savedJournalStickers, '日记贴纸', true);
           data.savedJournalStickers = undefined as any;
       }, data.savedJournalStickers?.length || 0);
 
       await runSection('相册图片', data.galleryImages !== undefined, async () => {
-          await clearAndAdd(STORE_GALLERY, data.galleryImages, '相册图片', true);
+          const pages = pendingBackupField(data.galleryImages)?.pages;
+          if (pages && hasStore(STORE_GALLERY)) {
+              // Do not collect all album shards. Keep the initial clear atomic
+              // with the first write, including empty leading archive pages.
+              let replace = !mediaOnly;
+              let done = 0;
+              for await (const page of pages()) {
+                  if (!page.length) continue;
+                  await putItems(STORE_GALLERY, page, '相册图片', true, done, data.galleryImages!.length, replace);
+                  replace = false;
+                  done += page.length;
+              }
+              if (replace) await clearStore(STORE_GALLERY);
+          } else if (mediaOnly) await mergeStore(STORE_GALLERY, data.galleryImages, '相册图片');
+          else await clearAndAdd(STORE_GALLERY, data.galleryImages, '相册图片', true);
           data.galleryImages = undefined as any;
       }, data.galleryImages?.length || 0);
       await runSection('日记', data.diaries !== undefined, async () => {
@@ -3876,15 +5465,15 @@ export const DB = {
           data.vrGuestbook = undefined as any;
       }, 1);
       await runSection('剧院剧本', data.vrScripts !== undefined, async () => {
-          if (hasStore(STORE_VR_SCRIPTS) && Array.isArray(data.vrScripts)) for (const s of data.vrScripts) await DB.saveVRScript(s);
+          if (hasStore(STORE_VR_SCRIPTS) && Array.isArray(data.vrScripts)) for (const s of await loaded(data.vrScripts)) await DB.saveVRScript(s);
           data.vrScripts = undefined as any;
       }, data.vrScripts?.length || 0);
       await runSection('历史舞台剧', data.vrStagedPlays !== undefined, async () => {
-          if (hasStore(STORE_VR_PLAYS) && Array.isArray(data.vrStagedPlays)) for (const p of data.vrStagedPlays) await DB.saveVRStagedPlay(p);
+          if (hasStore(STORE_VR_PLAYS) && Array.isArray(data.vrStagedPlays)) for (const p of await loaded(data.vrStagedPlays)) await DB.saveVRStagedPlay(p);
           data.vrStagedPlays = undefined as any;
       }, data.vrStagedPlays?.length || 0);
       await runSection('剧院预设', (data as any).vrPresets !== undefined, async () => {
-          if (hasStore(STORE_VR_PRESETS) && Array.isArray((data as any).vrPresets)) for (const p of (data as any).vrPresets) await DB.saveVRPreset(p);
+          if (hasStore(STORE_VR_PRESETS) && Array.isArray((data as any).vrPresets)) for (const p of await loaded((data as any).vrPresets)) await DB.saveVRPreset(p);
           (data as any).vrPresets = undefined as any;
       }, (data as any).vrPresets?.length || 0);
       await runSection('邮局信件', data.vrLetters !== undefined, async () => {
@@ -3893,7 +5482,7 @@ export const DB = {
       }, data.vrLetters?.length || 0);
       await runSection('彼方设置', data.vrSettings !== undefined, async () => {
           if (hasStore(STORE_VR_SETTINGS) && Array.isArray(data.vrSettings)) {
-              for (const rec of data.vrSettings) await DB.saveVRSettingRecord(rec);
+              for (const rec of await loaded(data.vrSettings)) await DB.saveVRSettingRecord(rec);
           }
           data.vrSettings = undefined as any;
       }, data.vrSettings?.length || 0);
@@ -3925,6 +5514,19 @@ export const DB = {
           importMcdLocal((data as any).mcdLocal); // token + 启用状态
           (data as any).mcdLocal = undefined;
       }, 1);
+      await runSection('3D 家园本机偏好', data.home3DLocal !== undefined, async () => {
+          importHome3DLocal(data.home3DLocal);
+          // Imported assets may contain an older localStorage mirror. Do not let
+          // the next startup resurrect preferences explicitly reset by this backup.
+          const mirror = await DB.getAssetRaw('ls_mirror_v1');
+          if (mirror?.data && typeof mirror.data === 'object' && !Array.isArray(mirror.data)) {
+              const values = {...mirror.data};
+              for (const key of HOME3D_LOCAL_KEYS) delete values[key];
+              await DB.saveAssetRaw('ls_mirror_v1', {...mirror, data: {...values, ...exportHome3DLocal()}});
+          }
+          data.home3DLocal = undefined;
+      });
+
       await runSection('MCP 服务器配置', (data as any).mcpLocal !== undefined, async () => {
           importMcpLocal((data as any).mcpLocal); // 用户自配的 MCP 服务器列表
           (data as any).mcpLocal = undefined;
@@ -3939,11 +5541,25 @@ export const DB = {
           );
           (data as any).amsg2GlobalConfig = undefined;
       }, 1);
+      await runSection('真实定位设置', userLocationSettings !== undefined, async () => {
+          await importUserLocationSettings(userLocationSettings);
+          data.userLocationSettings = undefined;
+      }, 1);
+      await runSection('外挂字幕设置', !mediaOnly && data.chatSubtitleByChar !== undefined, async () => {
+          importSubtitleSettings(data.chatSubtitleByChar);
+          data.chatSubtitleByChar = undefined;
+      }, 1);
+      await runSection('美化偏好', data.beautyPreferences !== undefined, async () => {
+          importBeautyPreferences(data.beautyPreferences);data.beautyPreferences=undefined;
+      });
+      await runSection('美化作者身份', data.beautyAuthorLocal !== undefined, async () => {
+          importBeautyAuthorBackup(data.beautyAuthorLocal);data.beautyAuthorLocal=undefined;
+      });
       await runSection('桌面皮肤偏好', (data as any).desktopSkinLocal !== undefined, async () => {
           await importDesktopSkinLocal((data as any).desktopSkinLocal); // 界面配色 + 看板 banner（data URL→本机 blob）
           (data as any).desktopSkinLocal = undefined;
       }, 1);
-      await runSection('歌曲', data.songs !== undefined, async () => {
+      await runSection('歌曲', !mediaOnly && data.songs !== undefined, async () => {
           await clearAndAdd(STORE_SONGS, data.songs, '歌曲', false);
           data.songs = undefined as any;
       }, data.songs?.length || 0);
@@ -3997,6 +5613,12 @@ export const DB = {
               data.memoryVectors = undefined as any;
               return;
           }
+          if (pendingBackupField(data.memoryVectors)?.pages) {
+              await clearAndAdd('memory_vectors', data.memoryVectors, '记忆向量', false);
+              data.memoryVectors = undefined as any;
+              return;
+          }
+          await loaded(data.memoryVectors);
           await clearStore('memory_vectors');
           const CHUNK_SIZE = 50;
           const total = data.memoryVectors.length;
@@ -4081,6 +5703,10 @@ export const DB = {
           await clearAndAdd(STORE_LIFE_SETTINGS, data.lifeRecordSettings, '生活记录设置', false);
           data.lifeRecordSettings = undefined as any;
       }, data.lifeRecordSettings?.length || 0);
+      await runSection('跟练动作本', data.workoutRoutines !== undefined, async () => {
+          await clearAndAdd(STORE_WORKOUT_ROUTINES, data.workoutRoutines, '跟练动作本', false);
+          data.workoutRoutines = undefined as any;
+      }, data.workoutRoutines?.length || 0);
 
       // 热点快照（全角色共享缓存）
       await runSection('热点快照', data.hotNewsSnapshots !== undefined, async () => {
@@ -4098,22 +5724,76 @@ export const DB = {
           data.pixelHomeLayouts = undefined as any;
       }, data.pixelHomeLayouts?.length || 0);
 
-      await runSection('用户资料', data.userProfile !== undefined, async () => {
+      // 自定义 App：包和数据随整合 / 文字包整表恢复。图标是内嵌图片，整合包里被抽成 assets/*，
+      // 要经 beforeWrite 还原；数据表只有 JSON 文本，不走素材还原。
+      // 媒体包只带图标，补到本机已装、id 相同的 App 上：恢复一个旧媒体包不能把 App 的代码和数据回滚。
+      // 包的行先过一遍清洗（utils/customApps/restoredApps.ts）；被丢掉的 App，它的数据也不入库。
+      let droppedCustomAppIds = new Set<string>();
+      await runSection('自定义 App', !mediaOnly && data.customApps !== undefined, async () => {
+          const rows = await loaded(data.customApps);
+          if (Array.isArray(rows)) {
+              const { apps, droppedIds } = sanitizeRestoredCustomApps(rows);
+              droppedCustomAppIds = droppedIds;
+              await clearAndAdd(STORE_CUSTOM_APPS, apps, '自定义 App', true);
+          }
+          data.customApps = undefined as any;
+      }, data.customApps?.length || 0);
+      await runSection('自定义 App 数据', !mediaOnly && data.customAppData !== undefined, async () => {
+          const rows = await loaded(data.customAppData);
+          await clearAndAdd(STORE_CUSTOM_APP_DATA, Array.isArray(rows) ? rows.filter(row => !droppedCustomAppIds.has(row?.appId)) : rows, '自定义 App 数据', false);
+          data.customAppData = undefined as any;
+      }, data.customAppData?.length || 0);
+      // 写入记录是文字，和 App 数据一样原样恢复；被丢掉的 App 的记录也不入库。
+      await runSection('自定义 App 写入记录', !mediaOnly && data.customAppWrites !== undefined, async () => {
+          const rows = await loaded(data.customAppWrites);
+          await clearAndAdd(STORE_CUSTOM_APP_WRITES, Array.isArray(rows) ? rows.filter(row => !droppedCustomAppIds.has(row?.appId)) : rows, '自定义 App 写入记录', false);
+          data.customAppWrites = undefined as any;
+      }, data.customAppWrites?.length || 0);
+      await runSection('自定义 App 图标', data.customAppIcons !== undefined, async () => {
+          const icons = (await loaded(data.customAppIcons) || []).filter(item => typeof item?.id === 'string' && typeof item.icon === 'string');
+          if (hasStore(STORE_CUSTOM_APPS) && icons.length) {
+              await beforeWrite(icons, '自定义 App 图标', true);
+              const iconById = new Map(icons.map(item => [item.id, item]));
+              // 用户换过图标的，包里原图标的留底跟着一起补；图标算在包的指纹里，变了要重新核对审核状态。
+              const patched = (await getAllFromStore<InstalledCustomApp>(STORE_CUSTOM_APPS))
+                  .filter(app => iconById.has(app.id))
+                  .map(app => mergeRestoredCustomAppIcon(app, iconById.get(app.id)!));
+              await putItems(STORE_CUSTOM_APPS, patched, '自定义 App 图标', false);
+          }
+          data.customAppIcons = undefined as any;
+      }, data.customAppIcons?.length || 0);
+
+      const profile = mediaOnly ? data.userProfileMedia ?? data.userProfile : data.userProfile;
+      await runSection('用户资料', profile !== undefined, async () => {
           if (!hasStore(STORE_USER)) return;
-          await beforeWrite(data.userProfile, '用户资料', true);
+          await beforeWrite(profile, '用户资料', true);
           await withStore(STORE_USER, store => {
+              if (mediaOnly) {
+                  if (!profile) return;
+                  const request = store.get('me');
+                  request.onsuccess = () => {
+                      if (request.result) store.put(restoreUserProfileMedia(request.result, profile));
+                  };
+                  return;
+              }
               store.clear();
               if (data.userProfile) {
                   store.put({ ...data.userProfile, id: 'me' });
               }
           });
           data.userProfile = undefined as any;
-      }, data.userProfile ? 1 : 0);
+          data.userProfileMedia = undefined;
+      }, profile ? 1 : 0);
 
       await runSection('银行状态', data.bankState !== undefined || data.bankDollhouse !== undefined, async () => {
           if (!hasStore(STORE_BANK_DATA)) return;
           await beforeWrite([data.bankState, data.bankDollhouse], '银行状态', true);
           await withStore(STORE_BANK_DATA, store => {
+              if (mediaOnly) {
+                  if (data.bankState) restoreBankMedia(store, { ...data.bankState, id: 'main_state' });
+                  if (data.bankDollhouse) restoreBankMedia(store, { id: 'dollhouse_state', data: data.bankDollhouse });
+                  return;
+              }
               store.clear();
               if (data.bankState) {
                   store.put({ ...data.bankState, id: 'main_state' });
@@ -4125,5 +5805,8 @@ export const DB = {
           data.bankState = undefined as any;
           data.bankDollhouse = undefined as any;
       }, (data.bankState ? 1 : 0) + (data.bankDollhouse ? 1 : 0));
+      // 导入会覆盖相同 ID 的旧记录，不能复用导入前或中途建立的校正缓存。
+      invalidateStoryTimelineRepair(db);
+      await ensureStoryTimelineRepair(db);
   }
 };

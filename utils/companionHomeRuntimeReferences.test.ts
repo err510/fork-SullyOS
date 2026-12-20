@@ -317,7 +317,7 @@ describe('CompanionHome touch request boundaries', () => {
     expect(settingsSource).toContain('data-testid="live2d-wardrobe-onboarding"');
     expect(settingsSource).toContain('data-testid="live2d-floating-settings-toggle"');
     expect(settingsSource).toContain('data-testid="live2d-floating-settings-panel"');
-    expect(settingsSource).toContain("useState<'actions' | 'framing'>('actions')");
+    expect(settingsSource).toContain("useState<'actions' | 'framing' | 'touch'>('actions')");
     expect(settingsSource).toContain('toggleWardrobe');
     expect(settingsSource).toContain("action.wardrobe ? { ...action, permission: 'manual' as const } : action");
     expect(stageSource).toContain('externalManualAction?: Live2DActionTrigger | null');
@@ -338,7 +338,8 @@ describe('CompanionHome touch request boundaries', () => {
     expect(source).toContain("const COMPANION_WARDROBE_DISCOVERY_KEY = 'sully-companion-wardrobe-discovery-v1'");
     expect(source).toContain('data-wardrobe-hint-active={wardrobeDiscoveryActive');
     expect(source).toContain('data-testid="companion-wardrobe-discovery-nudge"');
-    expect(source).toContain("setEditingPanel(staticCompanionActive ? 'stage' : 'character')");
+    expect(source).toContain("setEditingPanel('character')");
+    expect(source).toContain('data-testid="companion-portrait-composition"');
     expect(source).toContain('staticMode={staticCompanionActive}');
     expect(wardrobeSource).toContain('data-testid="companion-wardrobe-discovery-tip"');
     expect(wardrobeSource).toContain('场景与构图');
@@ -406,7 +407,7 @@ describe('CompanionHome touch request boundaries', () => {
     expect(source).not.toContain('data-testid="companion-generate-startup"');
     expect(source).toContain('中文原文（界面显示）');
     expect(source).toContain('语音译文（实际朗读）');
-    expect(source).toContain("label: '开机自启'");
+    expect(source).toContain("label: '开场预演'");
     expect(source).toContain('onModelReady={handleStageModelReady}');
     expect(source).toContain('COMPANION_BOOT_LOCK_PERFORMANCE');
     expect(source).toContain('const companionStartupPlayedThisSession = new Set<string>()');
@@ -457,8 +458,8 @@ describe('CompanionHome touch request boundaries', () => {
     expect(live2dSource).toContain("direction.gesture === 'tilt'");
     expect(live2dSource).toContain("internal.on('beforeModelUpdate', applyFinalHeadLock)");
     expect(live2dSource).toContain("internal.off('beforeModelUpdate', applyFinalHeadLock)");
-    expect(live2dSource).toContain("host.dataset.live2dHeadLocked = headMotionLockedRef.current ? 'true' : 'false'");
-    expect(live2dSource).toContain("host.dataset.live2dAmbientHeadSuppressed = locked ? 'true' : 'false'");
+    expect(live2dSource).toContain('if (host.dataset.live2dHeadLocked !== headLock) host.dataset.live2dHeadLocked = headLock');
+    expect(live2dSource).toContain('if (host.dataset.live2dAmbientHeadSuppressed !== ambientLock) host.dataset.live2dAmbientHeadSuppressed = ambientLock');
     expect(live2dSource).toContain('model.rotation = headMotionLockedRef.current || ambientAutonomyDisabledRef.current ? 0 : frame.rotation');
     expect(live2dSource).not.toContain('if (headMotionLockedRef.current) {\n      stopPerformanceMotions();');
     expect(live2dSource).toContain('stopPerformanceMotions();');

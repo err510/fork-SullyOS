@@ -1,9 +1,13 @@
 import { SARFacilityGuide } from './SARFacilityGuide';
+import { SARIdentityDetails } from './SARIdentityDetails';
 import React, { useEffect, useMemo, useState } from 'react';
 import { BookOpen, CaretLeft, Check, CircleNotch, Eye, Fingerprint, Play, X } from '@phosphor-icons/react';
 import type { APIConfig, CharacterProfile, CharacterGroup, GroupProfile, RealtimeConfig, SARCharacterCabinetNoteMeta, UserProfile } from '../../types';
 import TokenImg from '../../components/os/TokenImg';
+import { useConfirmDialog } from '../../hooks/useConfirmDialog';
 import { DB } from '../../utils/db';
+import { rewriteCabinetNote, saveCabinetNoteRevision } from '../../utils/vrWorld/sarCabinetNoteEdit';
+import { trackEvent } from '../../utils/analytics';
 import { SARCharacterPicker, SARPageNav } from './SARCharacterPicker';
 import './sar-cabinet-library.css';
 import { readSARSessionTheme, SARSimulationSession, type SARSessionTheme } from './SARSimulationSession';
@@ -15,12 +19,11 @@ import {
 } from '../../utils/vrWorld/sarGacha';
 import {
     forgeSARIdentityCard,
+    deleteSARIdentityCard,
     SARIdentitySaveError,
     saveSARIdentityCard,
     readSARSimulationState,
-    resolveSARUserMaskProfile,
     resolveSARWorldlineProfile,
-    resolveSARSimulationModules,
     startSARSimulationRun,
     type SARIdentityCard,
     type SARSimulationRun,
@@ -98,22 +101,28 @@ const IdentityCardView: React.FC<{
     onStartRun: () => void;
     onEnterRun: () => void;
     onAssemble: () => void;
+    onDelete: () => Promise<void>;
     error?: string;
-}> = ({ card, actor, run, onStartRun, onEnterRun, onAssemble, error }) => {
-    const { variant, story } = resolveSARSimulationModules(card);
+}> = ({ card, actor, run, onStartRun, onEnterRun, onAssemble, onDelete, error }) => {
+    const [confirmDelete, setConfirmDelete] = useState(false);
+    const [deleting, setDeleting] = useState(false);
     const worldline = resolveSARWorldlineProfile(card);
-    const userMask = resolveSARUserMaskProfile(card);
     return <main className="sarc-reader-card">
         <div className="sarc-card-reading">
             <div className="sarc-card-byline"><CharacterPortrait char={actor || { name: card.charName, avatar: '' }}/><span>{card.charName}<small>{worldline.worldName}</small></span></div>
             <h2>{card.profile.title}</h2><p className="sarc-card-logline">{card.profile.logline}</p>
             <section className="sarc-card-opening"><h3>故事的开头</h3><p>{card.profile.openingScene}</p><blockquote><span>{card.charName}</span>{card.profile.openingLine}</blockquote></section>
-            <details className="sarc-card-fold"><summary>你们在这里的身份</summary><h3>{card.charName}</h3><p>{card.profile.identity}</p><h3>与你的关系</h3><p>{card.profile.relationship}</p><h3>{userMask.title}</h3><p>{userMask.identity}</p><p>{userMask.lifePatch}</p></details>
-            <details className="sarc-card-fold"><summary>这张卡的背景</summary><h3>来自两枚模块</h3><p>{variant?.title||card.variantId} · {story?.title||card.storyId}</p><h3>这个世界</h3><p>{worldline.worldPremise}</p><h3>已发生的前情</h3><p>{worldline.arrivalPoint}</p><h3>另一段人生</h3><p>{card.profile.lifePatch}</p><h3>角色坚持的事</h3><p>{card.profile.steelSeal}</p><h3>随之而来的代价</h3><p>{card.profile.patchCost}</p><h3>表达与行为</h3><p>{card.profile.behaviorShift}</p></details>
+            <SARIdentityDetails card={card} />
             <p className="sarc-card-limit">一次故事最多五十次互动。你可以探索、陪伴，也可以只过眼前的生活。</p>
             <button type="button" className="sarc-card-another" onClick={onAssemble}>再铸一张异格</button>
+            <button type="button" className="sarc-card-another" disabled={deleting} onClick={() => setConfirmDelete(true)}>{card.deletionPending ? '重试删除档案' : '删除这张档案'}</button>
+            {confirmDelete && <div className="sarc-delete-backdrop"><section role="alertdialog" aria-modal="true" aria-label="删除异格档案" className="sarc-delete-dialog">
+                <h3>删除「{card.profile.title}」？</h3><p>这张身份卡和它的全部故事记录会一并删除，无法撤销。原角色、私聊及收藏的模块不受影响。</p>
+                <button type="button" className="sarc-card-another" disabled={deleting} onClick={() => setConfirmDelete(false)}>取消</button>
+                <button type="button" className="sarc-card-another" disabled={deleting} onClick={async () => { setDeleting(true); try { await onDelete(); } finally { setDeleting(false); } }}>{deleting ? '正在删除…' : '确认删除档案'}</button>
+            </section></div>}
         </div>
-        <footer className="sarc-card-start">{error && <p className="sarc-error" role="alert">{error}</p>}<button type="button" aria-label={!run?'进入故事':run.status==='active'?'继续故事':'重读这段故事'} onClick={run?onEnterRun:onStartRun}><Play size={16} weight="fill"/>{!run?'进入故事':run.status==='active'?'继续故事':'重读这段故事'}{run&&<small>{run.interactionsUsed} / {run.maxInteractions}</small>}</button></footer>
+        <footer className="sarc-card-start">{error && <p className="sarc-error" role="alert">{error}</p>}<button type="button" disabled={deleting || card.deletionPending} aria-label={!run?'进入故事':run.status==='active'?'继续故事':'重读这段故事'} onClick={run?onEnterRun:onStartRun}><Play size={16} weight="fill"/>{!run?'进入故事':run.status==='active'?'继续故事':'重读这段故事'}{run&&<small>{run.interactionsUsed} / {run.maxInteractions}</small>}</button></footer>
     </main>;
 };
 
@@ -176,7 +185,49 @@ const CabinetRecordsView: React.FC<{
     </main>;
 };
 
-const CharacterNoteView: React.FC<{ note: CharacterCabinetNoteRecord; actor?: CharacterProfile }> = ({ note, actor }) => (
+const CharacterNoteView: React.FC<{ note: CharacterCabinetNoteRecord; actor?: CharacterProfile; api: APIConfig; user: UserProfile;
+    onChanged: (note: CharacterCabinetNoteRecord) => void; onDeleted: () => void }> = ({ note, actor, api, user, onChanged, onDeleted }) => {
+    const { requestConfirm, confirmDialog } = useConfirmDialog({ portal: true });
+    const request = React.useRef<AbortController | null>(null);
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
+    useEffect(() => () => request.current?.abort(), []);
+    const edit = async (remove: boolean) => {
+        if ((!remove && !actor) || busy || request.current) return;
+        const confirmed = remove
+            ? await requestConfirm({
+                title: '删除这篇随笔？',
+                message: '将一并删除这篇随笔和聊天里对应的彼方活动卡，无法恢复。',
+                confirmText: '确认删除',
+                variant: 'danger',
+            })
+            : await requestConfirm({
+                title: '重新生成随笔？',
+                message: '将根据这次经历重新书写随笔，并覆盖当前已保存的随笔内容。',
+                confirmText: '重新生成',
+                variant: 'warning',
+            });
+        if (!confirmed) return;
+        const controller = new AbortController();
+        request.current = controller;
+        setBusy(true); setError('');
+        try {
+            if (remove) {
+                await DB.deleteMessage(note.messageId);
+                trackEvent('删除彼方芯片随笔');
+                if (!controller.signal.aborted) onDeleted();
+            } else if (actor) {
+                const notes = await rewriteCabinetNote(actor, user, api, note, controller.signal);
+                if (controller.signal.aborted) return;
+                await saveCabinetNoteRevision(note.messageId, note, notes);
+                trackEvent('重新生成彼方芯片随笔');
+                if (!controller.signal.aborted) onChanged({ ...note, notes });
+            }
+        } catch (cause) {
+            if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : '操作失败，请重试。');
+        } finally { request.current = null; if (!controller.signal.aborted) setBusy(false); }
+    };
+    return (
     <main className="sarc-note-view">
         <article>
             <header>
@@ -187,10 +238,17 @@ const CharacterNoteView: React.FC<{ note: CharacterCabinetNoteRecord; actor?: Ch
             <blockquote>{note.highlight}</blockquote>
             <section><small>WHAT HAPPENED</small><h3>事情怎么变成这样的</h3><p>{note.story}</p></section>
             <section className="is-handwritten"><small>PRIVATE MARGIN NOTES</small><h3>{note.actorName} 留在柜子里的随笔</h3><p>{note.notes}</p></section>
-            <footer>这篇记录来自 {note.actorName} 自己的彼方自由活动，不属于 User 的五十轮推演史册。</footer>
+            <div className="flex items-center gap-4 flex-wrap">
+                <button type="button" className="sarc-library-retry" disabled={busy || !actor} onClick={() => void edit(false)}>{busy ? '处理中…' : '重新生成随笔'}</button>
+                <button type="button" className="px-2 py-2 text-sm" disabled={busy} onClick={() => void edit(true)}>删除随笔</button>
+            </div>
+            {error && <p role="alert">{error}</p>}
+            <footer>这篇记录来自 {note.actorName} 自己的彼方自由活动，不属于与你的五十轮推演史册。</footer>
         </article>
+        {confirmDialog}
     </main>
-);
+    );
+};
 
 export const SARAssemblyCabinetOverlay: React.FC<{
     onClose: () => void;
@@ -314,6 +372,20 @@ export const SARAssemblyCabinetOverlay: React.FC<{
         }
     };
 
+    const deleteCard = async () => {
+        if (!activeCard) return;
+        setError('');
+        try {
+            setSimulationState(await deleteSARIdentityCard(activeCard.id));
+            setActiveCard(null); setView('cards');
+        } catch (cause: any) {
+            const state = readSARSimulationState();
+            setSimulationState(state);
+            setActiveCard(state.cards.find(card => card.id === activeCard.id) || activeCard);
+            setError((cause?.message || '删除失败') + '，请重试删除。');
+        }
+    };
+
     const handleBack = () => {
         if (view === 'cards') onClose();
         else if (view === 'session') setView('card');
@@ -331,7 +403,7 @@ export const SARAssemblyCabinetOverlay: React.FC<{
         <div className={`sarc-root ${view === 'cards' ? 'is-archive-home' : ''} ${paperSurface ? 'is-paper-surface' : 'is-machine-surface'} ${view==='card'||view==='session'?'is-reading-surface':''}`} role="dialog" aria-modal="true" aria-label="SAR 异格陈列柜">
             <SARCabinetStyle />
             <div className="sarc-grid-bg" />
-            {view !== 'session' && <header className="sarc-header sar-facility-header">
+            {view !== 'session' && <header className="sarc-header sar-facility-header" data-statusbar-tone={paperSurface ? undefined : 'light'}>
                 <button type="button" onClick={handleBack} aria-label={view === 'cards' ? '离开异格陈列柜' : '返回异界史册'}>{view === 'cards' ? <X size={18} /> : <CaretLeft size={19} />}</button>
                 <div><small>SAR ACTIVITY SPACE · CABINET</small><h1>{headerTitle}</h1></div>
                 <button type="button" className="sarc-header__records" onClick={() => view === 'cards' ? openAssembly() : setView('cards')} disabled={loading}><span>{view === 'cards' ? '＋' : simulationState.cards.length}</span><i>{view === 'cards' ? '铸造' : '史册'}</i></button>
@@ -347,7 +419,7 @@ export const SARAssemblyCabinetOverlay: React.FC<{
                 onRunChange={() => setSimulationState(readSARSimulationState())}
                 onThemeChange={setSessionTheme}
                 onBack={handleBack}
-            /> : view === 'card' && activeCard ? <IdentityCardView card={activeCard} actor={characters.find(char => char.id === activeCard.charId)} error={error} run={activeRun} onStartRun={startRun} onEnterRun={() => setView('session')} onAssemble={openAssembly} /> : view === 'note' && activeNote ? <CharacterNoteView note={activeNote} actor={characters.find(char => char.id === activeNote.actorId)} /> : view === 'cards' ? <CabinetRecordsView
+            /> : view === 'card' && activeCard ? <IdentityCardView key={activeCard.id} onDelete={deleteCard} card={activeCard} actor={characters.find(char => char.id === activeCard.charId)} error={error} run={activeRun} onStartRun={startRun} onEnterRun={() => setView('session')} onAssemble={openAssembly} /> : view === 'note' && activeNote ? <CharacterNoteView key={activeNote.id} note={activeNote} actor={characters.find(char => char.id === activeNote.actorId)} api={apiConfig} user={userProfile} onChanged={setActiveNote} onDeleted={() => { setActiveNote(null); setView('cards'); }} /> : view === 'cards' ? <CabinetRecordsView
                 shelf={shelf} onShelfChange={setShelf} characters={characters} characterGroups={characterGroups} selectedCharId={selectedCharId} onSelectChar={setSelectedCharId}
                 cards={simulationState.cards} runs={simulationState.runs} notes={characterNotes} notesLoading={notesLoading}
                 notesError={notesError} onRetryNotes={() => setNotesRetry(value => value + 1)}

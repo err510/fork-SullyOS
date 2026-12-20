@@ -21,6 +21,7 @@ import type {
 import { BUFF_META } from './memoryDiveTypes';
 import { ROOM_META, roomDisplayName } from './roomTemplates';
 import { ContextBuilder } from '../../utils/context';
+import { resolveAuxiliaryApi } from '../../utils/apiSlots';
 import {
   planRoomVisit,
   generateIntroDialogues, generateOutroDialogues,
@@ -288,6 +289,7 @@ const MemoryDiveMode: React.FC<Props> = ({
     setIsLoadingScript(true);
     setLoadError(null);
     try {
+
       const res = await planRoomVisit(
         {
           charId, charName, userName, room: s.currentRoom,
@@ -300,8 +302,7 @@ const MemoryDiveMode: React.FC<Props> = ({
           previousEndingLine: prevEndingLineRef.current,
           previousEndingSpeaker: prevEndingSpeakerRef.current,
         },
-        apiConfig, fullCharContext, remoteVectorConfig,
-      );
+        apiConfig, fullCharContext, remoteVectorConfig, );
       scriptRef.current = res.script;
       beatIdxRef.current = 0;
       setRoomMemoryTexts(res.memoryTexts);
@@ -346,6 +347,7 @@ const MemoryDiveMode: React.FC<Props> = ({
 
     preloadingRef.current = true;
     try {
+
       const res = await planRoomVisit(
         {
           charId, charName, userName, room: next,
@@ -358,8 +360,7 @@ const MemoryDiveMode: React.FC<Props> = ({
           previousEndingLine: prevEndingGuess,
           previousEndingSpeaker: 'narrator',
         },
-        apiConfig, fullCharContext, remoteVectorConfig,
-      );
+        apiConfig, fullCharContext, remoteVectorConfig, );
       // 真正切过去时 currentRoom 才是 next，本地已改过的话要放弃
       if (sessionRef.current?.currentRoom !== s.currentRoom) return;
       preloadedRef.current = { roomId: next, script: res.script, memoryTexts: res.memoryTexts };
@@ -604,9 +605,7 @@ const MemoryDiveMode: React.FC<Props> = ({
     // 但潜意识里会留一层情绪底色，与 chat app 的 buff 系统共用同一套机制
     // 情绪 API 未单独配置时回退到主 apiConfig（与记忆宫殿副 API 完全独立）
     if (charProfile.emotionConfig?.enabled) {
-      const emotionApi = (charProfile.emotionConfig.api?.baseUrl)
-        ? charProfile.emotionConfig.api
-        : { baseUrl: apiConfig.baseUrl, apiKey: apiConfig.apiKey, model: apiConfig.model };
+      const emotionApi = resolveAuxiliaryApi(apiConfig.emotionApi, apiConfig);
       // fire-and-forget
       emitDiveEmotion({
         charProfile,
@@ -674,7 +673,7 @@ const MemoryDiveMode: React.FC<Props> = ({
 
   if (showResult) {
     return (
-      <div className="h-full w-full flex flex-col items-center justify-center bg-slate-950 p-6">
+      <div className="h-full w-full flex flex-col items-center justify-center bg-slate-950 p-6" data-statusbar-tone="light">
         <div className="max-w-sm w-full space-y-6 text-center">
           <div className="text-3xl">✨</div>
           <h2 className="text-lg font-bold text-slate-100">记忆潜行结束</h2>
@@ -711,7 +710,7 @@ const MemoryDiveMode: React.FC<Props> = ({
 
   if (!session) {
     return (
-      <div className="h-full w-full flex items-center justify-center bg-slate-950">
+      <div className="h-full w-full flex items-center justify-center bg-slate-950" data-statusbar-tone="light">
         <span className="text-xs text-slate-500">正在下沉……</span>
       </div>
     );
@@ -738,8 +737,9 @@ const MemoryDiveMode: React.FC<Props> = ({
     >
       {/* 顶栏（薄） */}
       <div
+        data-statusbar-tone="light"
         className="shrink-0 flex items-center justify-between px-3 pb-1.5 bg-black/70 backdrop-blur-sm border-b border-slate-800 z-20"
-        style={{ paddingTop: 'max(2.75rem, var(--safe-top, 0px))' }}
+        style={{ paddingTop: 'max(2.75rem, var(--chrome-top))' }}
       >
         <div className="flex items-center gap-1">
           <button onClick={handleUserExit}

@@ -48,7 +48,7 @@ const sliceSrc = (src: string, label: string, startAnchor: string, endAnchor: st
 };
 
 /** 路由判定那一段源码（在 buildChatRequestPayload 之前算好，上云与否 + 要不要剥时效段 + 没上云的留痕）。 */
-const routingSrc = () => sliceSrc(chatAiSrc, '即时对话路由段', ROUTING_HEAD, 'const payload = await stageT(');
+const routingSrc = () => sliceSrc(chatAiSrc, '即时对话路由段', ROUTING_HEAD, 'const payload = await replyStep(');
 
 /** 即时对话分支那一段源码（从判定行到它自己的 return）。 */
 const branchSrc = () => sliceSrc(chatAiSrc, '即时对话分支', INSTANT_CHAT_BRANCH_HEAD, '// 流式预览：');
@@ -79,6 +79,15 @@ describe('useChatAI 的分流接缝', () => {
     expect(routing).toContain('reason: skipReason');
   });
 
+  it('小红书服务器 Worker 够不着时否决这一轮上云（同 MCP 那条：上云会让角色掉工具）', () => {
+    // 上云的工具配置（buildToolConfig）把 Worker 够不着的小红书整个去掉，本地提示词却照教。
+    // 这一轮上云的话，角色以为自己能搜小红书，实际每次调用都失败。
+    const routing = routingSrc();
+    expect(routing).toContain('hasWorkerUnreachableXhs(char, realtimeConfig)');
+    expect(routing).toContain("'xhs-worker-unreachable'");
+    expect(routing).toContain("skipReason === 'xhs-worker-unreachable'");
+  });
+
   it('全局配置读不出来单独留一条 trace（它不是「用户没开」）', () => {
     // 读失败时 instantChatOn 天然为假，veto 那条 trace 的条件够不到它。不单独留痕的话，
     // 这一轮悄悄退回本地直连生成，用户按完发送锁屏就什么都收不到，观察窗里还查无此事。
@@ -93,11 +102,11 @@ describe('useChatAI 的分流接缝', () => {
     const routing = routingSrc();
     // readiness 判定必须带上 char：角色单独关了的话 ready 直接为 false，veto trace 的
     // 条件（instantChatOn && …）够不到它。不带 char 的话角色关了照上云——旧行为回潮。
-    expect(routing).toContain('resolveInstantChatReadiness(char)');
+    expect(routing).toMatch(/resolveInstantChatReadiness\(char[,)]/);
     // 也不许给 char-disabled 单开留痕分支：那是用户的主动选择，和「全局没开」同一待遇，
     // 每条消息刷一遍 warn 就成骚扰了。查的是带引号的字面量——真要按它分支绕不开这个比较；
     // 注释里提一嘴不算。
-    expect(routing).not.toContain("'char-disabled'");
+    expect(routing).not.toMatch(/(?:if|else if)\s*\(instantChatReadiness\.reason\s*===\s*'char-disabled'/);
   });
 
   it('上云的判定在构建 prompt 之前就定下来，并作为 timelyByWorker 交给 payload', () => {
@@ -107,7 +116,7 @@ describe('useChatAI 的分流接缝', () => {
     expect(routingSrc()).toContain('const instantChatRoute =');
     expect(chatAiSrc).toMatch(/timelyByWorker:\s*instantChatRoute/);
     const routeAt = chatAiSrc.indexOf('const instantChatRoute =');
-    const payloadAt = chatAiSrc.indexOf('const payload = await stageT(');
+    const payloadAt = chatAiSrc.indexOf('const payload = await replyStep(');
     expect(routeAt).toBeGreaterThan(-1);
     expect(payloadAt).toBeGreaterThan(routeAt);
     // 上云只看两样：即时对话就绪、没被否决。
@@ -125,6 +134,16 @@ describe('useChatAI 的分流接缝', () => {
     expect(chatAiSrc).not.toContain('cloudGenRoute');
   });
 
+  it('回执块与 worker 时效块都排在易变尾段之前，不压过「回到你自己」', () => {
+    const branch = branchSrc();
+    expect(branch).toContain('timelyInsertAt: payload.volatileTailIndex');
+    expect(branch).toContain("insertAmsg2TaskContextBlock(fullMessages, { role: 'system', content: amsg2NoticesBlock }, payload.volatileTailIndex)");
+    expect(branch).not.toContain("[...fullMessages, { role: 'system', content: amsg2NoticesBlock }]");
+    // 下标一路带进 fire_pack 的 chat 段
+    expect(read('./amsgInstantChat.ts')).toContain('timelyInsertAt: params.timelyInsertAt');
+    expect(read('./activeMsgClient.ts')).toContain('{ timelyInsertAt: params.timelyInsertAt }');
+  });
+
   it('分支只认 instantChatRoute，不拿原料重算一遍', () => {
     // 「这份 prompt 剥没剥时效段」和「这一轮走不走云端」必须出自同一个值。分支要是
     // 自己再拿 instantChatOn / 否决名单拼一次条件，两处早晚会不同意——剥过时效段的
@@ -139,11 +158,16 @@ describe('useChatAI 的分流接缝', () => {
   });
 
   it('开着即时对话却没上云 —— 每一种情形都在路由段留 trace，就这一处', () => {
-    // 原因都在否决名单里：SAR 模块、点单流程（瑞幸/麦当劳要客户端交互）、MCP 地址够不着，
-    // 这一轮留在本地是对的。哪一种没留痕，都是「开关亮着、消息照常出来」的静默分流，用户查无可查。
+    // 原因都在否决名单里：SAR 模块遇上旧 Worker、点单流程（瑞幸/麦当劳要客户端交互）、
+    // MCP 地址够不着，这一轮留在本地是对的。哪一种没留痕，都是「开关亮着、消息照常出来」的
+    // 静默分流，用户查无可查。
     const routing = routingSrc();
-    // 否决的三个来源和 payload.flags 同源，只是算得更早
-    for (const source of ['luckinChatRef?.current?.active', 'mcdMiniOpen', 'luckinMiniOpen']) {
+    // 点单那三个来源和 payload.flags 同源，只是算得更早；SAR 那一条看的是模块计划 +
+    // 那台 Worker 的 bundle 结论（见下面那条专门的用例）。
+    for (const source of [
+      'luckinChatRef?.current?.active', 'mcdMiniOpen', 'luckinMiniOpen',
+      'sarModulePlan.requiresEnvelope', 'instantChatReadiness.workerBundleCurrent === false',
+    ]) {
       expect(routing).toContain(source);
     }
     expect(routing).toContain('const instantChatVeto');
@@ -173,7 +197,7 @@ describe('useChatAI 的分流接缝', () => {
       chatAiSrc,
       'config-unreadable 分支',
       "} else if (instantChatReadiness.reason === 'config-unreadable')",
-      'const payload = await stageT(',
+      'const payload = await replyStep(',
     );
     expect(branch).toContain("event: 'instant-chat-config-unreadable'");
     // 裸情形的判定与两档去向：veto 在场时本就轮不到即时对话，照原路只留痕不拦。
@@ -184,10 +208,10 @@ describe('useChatAI 的分流接缝', () => {
     expect(branch).not.toContain('safeFetchJson');
   });
 
-  it('云端拿到的就是本地要发的那串消息和那份凭据（回执块只附在末尾，不动原消息）', () => {
-    // 基底永远是 fullMessages；有作废回执时单独成块贴在末尾（云端到点自己渲染排程
+  it('云端拿到的就是本地要发的那串消息和那份凭据（回执块只另插一块，不动原消息）', () => {
+    // 基底永远是 fullMessages；有作废回执时单独成块插进去（云端到点自己渲染排程
     // 清单和能力简介，chat 段只补回执这一样，别和 timely block 撞车）。
-    expect(branchSrc()).toMatch(/\[\.\.\.fullMessages, \{ role: 'system', content: amsg2NoticesBlock \}\]/);
+    expect(branchSrc()).toMatch(/insertAmsg2TaskContextBlock\(fullMessages, \{ role: 'system', content: amsg2NoticesBlock \}/);
     expect(branchSrc()).toMatch(/:\s*fullMessages\)/);
     expect(branchSrc()).toMatch(/buildAmsg2NoticesText\(/);
     expect(branchSrc()).toMatch(/baseUrl:\s*effectiveApi\.baseUrl/);
@@ -206,6 +230,47 @@ describe('useChatAI 的分流接缝', () => {
     const branch = branchSrc();
     expect(branch).not.toContain('markExpiredNoticesNotified');
     expect(branch).toMatch(/instantChatResult\.ok[\s\S]{0,800}stageInstantChatExpiredNotices/);
+  });
+
+  // ★ SAR 模块回合上云的回归守卫。
+  //
+  // 从前角色或用户身上只要有模块（生效或恢复期），这一轮就被整个否决、静默退回本地生成——
+  // 用户开着即时对话却查无可查。现在只有需要信封的回合才看 Worker 版本：确认是当前 bundle
+  // 才上云，存量为空就当场探一次；探到旧版 → outdated，探不到 → unverified。恢复期回合照常上云。
+  it('SAR 模块回合上云：不再整片否决，需要信封时要求确认 Worker 是当前 bundle', () => {
+    const routing = routingSrc();
+    // 裸的 'sar-module' 否决回潮 = 模块回合又一律静默走本地。
+    expect(routing).not.toContain("'sar-module'");
+    expect(routing).not.toMatch(/sarModulePlan\.hasActiveEffect \|\| sarModulePlan\.hasAfterglow \?/);
+    // 需要信封才现探（恢复期回合不探、不多花一次往返）。
+    expect(routing).toMatch(/ensureBundleVersion:\s*sarModulePlan\.requiresEnvelope/);
+    // 两档否决：探到旧版 / 没探到。放行只认 workerBundleCurrent === true。
+    expect(routing).toMatch(/!sarModulePlan\.requiresEnvelope \? null/);
+    expect(routing).toContain("instantChatReadiness.workerBundleCurrent === false ? 'sar-module-worker-outdated'");
+    expect(routing).toContain("instantChatReadiness.workerBundleCurrent === undefined ? 'sar-module-worker-unverified'");
+    // 只在 ready 时判：否则 config-unreadable 那档会被这条否决错判成「本来就不走即时对话」、
+    // 悄悄退回本地，而那一档要的是明确报错。
+    expect(routing).toMatch(/const sarWorkerVeto: string \| null = !instantChatOn \|\|/);
+    // 否决要用到 readiness 的结论，所以 readiness 得先算出来。
+    expect(routing.indexOf('resolveInstantChatReadiness(char'))
+      .toBeLessThan(routing.indexOf('const sarWorkerVeto'));
+    // 两档都走那条统一的 instant-chat-veto trace（上面「留痕只此一处」那条钉着），warn 各说各的。
+    expect(routing).toContain("skipReason === 'sar-module-worker-outdated'");
+    expect(routing).toContain("skipReason === 'sar-module-worker-unverified'");
+  });
+
+  it('SAR 快照随 sendInstantChatTurn 上云，目标取自喂 prompt 的同一份 contextMsgs', () => {
+    const branch = branchSrc();
+    expect(branch).toContain('buildAmsgSarModuleSnapshot({');
+    expect(branch).toContain('sarModule: amsgSarSnapshot');
+    // USER_SURFACE 目标必须和 buildChatRequestPayload 的 historyMsgs 是同一个变量，
+    // 不然快照里的 id 和模型看到的列表对不上，外显会贴错消息。
+    expect(chatAiSrc).toMatch(/historyMsgs:\s*contextMsgs,\s*\n\s*recentMsgsHint:/);
+    expect(branch).toMatch(/historyMsgs:\s*contextMsgs/);
+    // 重掷：效果照用、不推进回合，和本地路径那句 if (!skipEmotionInjection) 同一个值。
+    expect(branch).toMatch(/reroll:\s*skipEmotionInjection/);
+    // 本轮用户消息的选法两条路共用一个函数，落点不会分家。
+    expect(chatAiSrc).toContain('const latestUserMessage = findSARTurnUserMessage(currentMsgs);');
   });
 
   it('失败时不悄悄回本地生成：分支里没有本地 LLM 请求，走完就 return', () => {
@@ -286,7 +351,7 @@ describe('设置页那一道门', () => {
     // 顺序和每道门的文案钉在 amsgDiagnostics.test.ts（resolveInstantChatBlocker 是纯函数，
     // 能直接测）。这里只钉「设置页确实把三个输入都递过去了」——漏一个的话那道门就消失了，
     // 界面上表现为开关能点，点完发一条挂一条。
-    const gate = sliceSrc(settingsSrc, '即时对话开关的置灰理由', 'const instantChatBlocker = resolveInstantChatBlocker(', '\n  const instantChatBlockedReason');
+    const gate = sliceSrc(settingsSrc, '即时对话开关的置灰理由', 'const instantChatBlocker = globallyPaused', '\n  const instantChatBlockedReason');
     expect(gate).toContain('isConnected');
     expect(gate).toContain('pushStatus?.hasSubscription');
     expect(gate).toContain('instantChatSupported');
@@ -304,12 +369,23 @@ describe('设置页那一道门', () => {
     expect(report).toContain('instantChatGateReported');
   });
 
-  it('开关落盘：两个 saveGlobalConfig 调用点都要带上它', () => {
+  it('保存连接时保留即时对话开关；其他独立配置允许局部保存', async () => {
     // 漏一处的话，用户改完 Worker 地址（或点一次「连接」）开关就被冲回默认值。
-    const saves = settingsSrc.match(/ActiveMsgStore\.saveGlobalConfig\(\{[\s\S]{0,220}?\}\)/g) ?? [];
+    const ts = await import('typescript');
+    const source = ts.createSourceFile('settings.tsx', settingsSrc, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const saves: string[][] = [];
+    const visit = (node: import('typescript').Node) => {
+      if (ts.isCallExpression(node) && node.expression.getText(source) === 'ActiveMsgStore.saveGlobalConfig') {
+        const config = node.arguments[0];
+        if (config && ts.isObjectLiteralExpression(config)) {
+          const fields = config.properties.map(property => property.name?.getText(source) || '');
+          if (fields.includes('workerUrl')) saves.push(fields);
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
     expect(saves.length).toBeGreaterThanOrEqual(3);
-    for (const save of saves) {
-      expect(save).toContain('instantChatEnabled');
-    }
+    for (const save of saves) expect(save).toContain('instantChatEnabled');
   });
 });

@@ -1,9 +1,19 @@
+import { CHAT_BUBBLE_FORMAT_RULES } from './chatOutputStylePrompt';
+import { resolveCharacterUser } from './userPersona';
+import { isMonthlyRecallEnabled } from './monthlyRecall';
+import { stripDateVoiceTranslations } from './dateVoiceText';
+import {weatherForCharacter} from './characterWeather';
+import {secretNoteContext} from './secretNote';
+import { buildCharacterResponsePrinciples } from './characterResponsePrinciples';
+import { expandHomeContextHistory } from './homeContextSegments';
+import { hasReliableMessageTimestamp, protectPendingChatTurn } from './storyTheaterTimeline';
 import { sarPublicContext } from './vrWorld/kanataPublicContext';
 import { kanataTitleContext } from './vrWorld/kanataTitle';
 import { selectCharacterContextMessages } from './chatContextRange';
 
 import { CharacterProfile, UserProfile, Message, Emoji, EmojiCategory, GroupProfile, RealtimeConfig, DailySchedule } from '../types';
-import { ContextBuilder } from './context';
+import { ContextBuilder, canCharSeeUserListening } from './context';
+import { BUILTIN_SULLY_ID, SULLY_CHAT_HANDOFF } from './sullyIdentity';
 import { DB } from './db';
 import { formatLifeSimResetCardForContext } from './lifeSimChatCard';
 import { formatQixiEventCardForContext, tryParseQixiEventChatCard } from './qixiChatCard';
@@ -11,35 +21,107 @@ import { normalizeMessageContent, stickerNameFromUrl, theaterWhenPhrase } from '
 import { formatTransferRecord } from './transferFormat';
 import { computeCurrentListening, getCurrentSlot } from './charMusicSchedule';
 import { getCharLyricSnippet } from './charLyricCache';
-import { MusicCfg, loadMusicCfgStandalone } from '../context/MusicContext';
+import { MusicCfg, loadMusicCfgStandalone, loadMusicPlaybackSnapshot, canAddSongToCharPlaylist } from '../context/MusicContext';
+import { packageHas } from './iosPackage';
 import { RealtimeContextManager, NotionManager, FeishuManager, defaultRealtimeConfig } from './realtimeContext';
+import { getBackgroundUserLocationContext, getUserLocationContext } from './userLocation';
 import { isScheduleFeatureOn } from './scheduleFeature';
 import { VOICE_ACTING_GUIDE } from './minimaxTts';
-import { FISH_VOICE_ACTING_GUIDE } from './fishAudioTts';
+import { getFishVoiceActingGuide } from './fishAudioTts';
 import { getElevenLabsModel, getTtsProvider, getVoicePromptOverride } from './ttsProvider';
 import { getElevenLabsVoiceActingGuide } from './elevenLabsTts';
-import { resolveCharTimeZone, nowInTimeZone } from './timezone';
+import { resolveCharTimeZone, nowInTimeZone, tzAwarenessNote } from './timezone';
 import { buildLifeRecordInjection } from './lifeRecords';
 import { isWorkerReachableUrl } from './amsgToolPack';
 import { isAmsg2EnabledForChar } from './amsg2Tasks';
 import { getCharNameById } from './charNameRegistry';
 import { getLocalDateKey } from './localDate';
+import { groupTopicSummaryText } from './groupChat/topicBoxes';
 import { getDailyScheduleForChar } from './dailySchedule';
 import { formatRelativeAge } from './groupChat/relativeTime';
 import { isBlobRef } from './blobRef';
 import { voiceLanguagePromptLabel } from './voiceLanguage';
+import { normalizeVoiceTags } from './sanitize';
+import { buildAppLockStatus } from './appLockPrompt';
+import { getAppLockPromptContext } from './appLockPromptContext';
 
 // 语音格式指导按当前 TTS 服务商二选一：用 MiniMax 才注入 MiniMax 那套（含 <#秒#> 停顿标记），
 // 用鱼声则注入鱼声版（去掉 MiniMax 专属标记，改用标点 / 省略号控制停顿）。
-// 用户在「设置 → 其他 API → 语音提示词」里自定义过该服务商的指南时，优先用用户那份；留空则回退内置默认。
-const voiceActingGuide = (): string => {
+// 用户在「设置 → 语音与写歌 → 语音提示词」里自定义过该服务商的指南时，优先用用户那份；留空则回退内置默认。
+export const voiceActingGuide = (): string => {
   const provider = getTtsProvider();
   const custom = getVoicePromptOverride(provider);
   if (custom) return custom;
-  if (provider === 'fishaudio') return FISH_VOICE_ACTING_GUIDE;
+  if (provider === 'fishaudio') return getFishVoiceActingGuide();
   if (provider === 'elevenlabs') return getElevenLabsVoiceActingGuide(getElevenLabsModel());
   return VOICE_ACTING_GUIDE;
 };
+
+/**
+ * 私聊「🎤 语音消息功能」那段格式说明（角色开了语音消息时注入）。群聊轮询模式复用同一段，见 docs/group-chat.md「语音条」。
+ */
+export function buildChatVoicePrompt(char: Pick<CharacterProfile, 'chatVoiceLang'>): string {
+    const voiceLang = char.chatVoiceLang || '';
+    const langLabel = voiceLang ? voiceLanguagePromptLabel(voiceLang) : '';
+    if (voiceLang) {
+        return `\n\n### 🎤 语音消息功能
+
+用户开启了语音消息功能，语音语种为：${langLabel}（${voiceLang}）。
+
+**你可以发送语音消息！** 就像真人用微信一样，你可以选择打字或者发语音。整轮只回复一次，不要让文字和语音各自回答一遍同一条用户消息。
+发语音用两个标签成对写：\`<语音>${langLabel}台词</语音>\` 紧跟 \`<字幕>中文字幕</字幕>\`。
+<语音> 里是真正被朗读的${langLabel}，<字幕> 里是同一段话的中文——语音条的「转文字」面板会直接用它当对照翻译，用户对着中文听${langLabel}。
+
+规则：
+1. \`<语音>\` 里写${langLabel}——只写会被朗读的文字。可选 emotion 属性标整条情绪：\`<语音 emotion="happy">…</语音>\`，emotion 只能取 happy/sad/angry/fearful/disgusted/surprised/calm/fluent（情绪不强就别加）
+2. \`<字幕>\` 里写这条语音的中文版，内容和${langLabel}一致、逐段对齐（${langLabel}分几段中文就分几段）。**<字幕> 必须紧跟在 </语音> 后面，永远成对出现，不能单独用**
+3. 标签外可以发补充新信息的普通中文短消息。整轮只有一份回复，文字和语音分工表达，不得各自完整回答一遍；语音说过的信息，也不要换种说法在文字里再讲一次。
+
+示例：
+你说真的假的？
+<语音 emotion="surprised">Wait... are you serious?</语音>
+<字幕>等等……你是认真的？</字幕>
+
+<语音 emotion="sad">I don't wanna move anymore... (sighs)</语音>
+<字幕>啊不想动了……（叹气）</字幕>
+
+要求：
+- <语音> 里的${langLabel}要自然口语化，符合你的性格，不要机翻味
+- <语音> 里想要笑、叹气等真实语气用官方英文标签 (laughs)/(sighs)/(chuckle)/(gasps) 等，**不要写中文（轻笑）这类舞台指示**（中文括号会被直接删掉、不朗读）
+- 每条消息最多一个 <语音> + <字幕> 组合
+- 不是每条消息都要发语音！像真人一样，有时候打字，有时候发语音，自然切换
+- 比较适合发语音的场景：撒娇、吐槽、语气很重的话、懒得打字的时候
+- 比较适合打字的场景：发链接、正经讨论、很短的回复如"嗯"、"好"
+
+${voiceActingGuide()}`;
+    } else {
+        return `\n\n### 🎤 语音消息功能
+
+用户开启了语音消息功能。
+整轮回复只构思一次：语音是这轮消息中的一种气泡，不是额外再独立回复一遍。先决定每句话用文字还是语音，同一个信息只发一次；语音已有内置转文字，无需在标签外抄写或改写语音内容。
+
+**你可以发送语音消息！** 就像真人用微信一样，你可以选择打字或者发语音。
+用 \`<语音>要说的话</语音>\` 标签来发送语音。标签里的内容会被转成真正的语音条显示给用户。
+可选地用 emotion 属性设定整条语音的情绪：\`<语音 emotion="happy">…</语音>\`，emotion 只能取 happy/sad/angry/fearful/disgusted/surprised/calm/fluent（情绪不强就别加）。
+
+示例：
+<语音 emotion="happy">哎你今天干嘛去了啊？</语音>
+
+我看到一个好搞笑的视频
+<语音>你快去看！就那个什么……(chuckle)啊我忘了叫什么了，反正超搞笑的</语音>
+
+要求：
+- <语音> 里只写会被朗读的文字，不要写中文舞台指示/括号动作；想要笑、叹气等真实语气，用官方英文标签 (laughs)/(sighs)/(chuckle)/(gasps) 等（中文括号会被直接删掉、不朗读）
+- 每条消息最多一个 <语音> 标签
+- 不是每条消息都要发语音！像真人一样，有时候打字，有时候发语音，自然切换
+- 比较适合发语音的场景：撒娇、吐槽、语气很重的话、懒得打字的时候、想让对方听到你语气的时候
+- 比较适合打字的场景：发链接、正经讨论、很短的回复如"嗯"、"好"
+- 标签外的文字会正常显示为文本消息
+- **【重要】语音和文字是两种不同的表达方式，不要复读！** 如果你同时发了文字和语音，语音的内容不能是文字的重复或复述。要么单独发语音（不带文字），要么文字和语音表达不同的内容（比如文字聊正事，语音补一句吐槽/撒娇；或者文字发完一段话后，语音单独补充一个新的想法）。你不会打完字又发一条语音把同样的话再说一遍的——那很奇怪。
+
+${voiceActingGuide()}`;
+    }
+}
 
 /**
  * 这个值是「一张图 / 一段媒体」而不是正文吗？认三种形态：内嵌 data URL、http(s) 外链、
@@ -75,21 +157,23 @@ function summarizeGroupMsgContent(m: Message): string {
         // BARE_TRANSFER_RE 兜得住。
         case 'transfer': return `[转账${meta.amount ?? ''}]`;
         case 'social_card': return `[分享帖子${meta.post?.title ? '：' + meta.post.title : ''}]`;
+        case 'friend_feed_share_card': return '[分享好友圈帖子]';
         case 'chat_forward': return '[转发的聊天记录]';
         case 'xhs_card': return '[小红书笔记]';
         case 'score_card': return '[评分卡]';
         case 'music_card': return '[分享音乐]';
         case 'mcd_card': return '[麦当劳点餐]';
-        case 'html_card': return '[HTML卡片]';
+        case 'html_card': return meta.groupGameRecap ? String(m.content || '').slice(0, GROUP_MSG_TEXT_CAP) : '[HTML卡片]';
         case 'news_card': return '[新闻卡片]';
         case 'trpg_card': return `[TRPG游戏片段${meta.trpg?.gameTitle ? '：《' + meta.trpg.gameTitle + '》' : ''}]`;
         case 'novel_card': return `[笔友会小说章节${meta.novel?.bookTitle ? '：《' + meta.novel.bookTitle + '》' : ''}]`;
         case 'world_card': return `[家园生活记录${meta.worldName ? '：' + meta.worldName : ''}]`;
         case 'sim_card': return `[一段回忆${meta.simCard?.theme ? '：' + meta.simCard.theme : ''}]`;
         case 'phone_card': return `[手机内容${meta.phoneCard?.title ? '：' + meta.phoneCard.title : ''}]`;
-        case 'group_topic_card': return `[群聊公共话题盒${meta.groupTopicBox?.title ? '：' + meta.groupTopicBox.title : ''}] ${meta.groupTopicBox?.summary || m.content || ''}`;
+        case 'group_topic_card': return `[群聊公共话题盒${meta.groupTopicBox?.title ? '：' + meta.groupTopicBox.title : ''}] ${meta.groupTopicBox?.summary ? groupTopicSummaryText(meta.groupTopicBox) : m.content || ''}`;
         default: {
-            const c = typeof m.content === 'string' ? m.content : '';
+            // 群里的双语消息（docs/group-chat.md「译文」）只取原文侧，和私聊历史 cleanApiMessages 同一口径。
+            const c = typeof m.content === 'string' ? m.content.replace(/\s*%%BILINGUAL%%[\s\S]*$/i, '') : '';
             // 兜底：任何 data:/http(s) 链接、blobref 令牌都不内联，防止异常/未来新增类型漏网
             // （令牌内联出去还会在网络出口被还原成完整 data URL，比原样漏一个 URL 贵得多）
             if (isMediaValue(c)) return '[媒体]';
@@ -97,6 +181,24 @@ function summarizeGroupMsgContent(m: Message): string {
         }
     }
 }
+
+/** 转发卡进模型上下文的文本。群聊转发的每条消息自带发言人名（senderName），旧私聊转发按角色推回双方名字。 */
+export const formatChatForwardForContext = (raw: string, timeStr: string): string => {
+    try {
+        const fwd = JSON.parse(raw);
+        const lines = (fwd.messages || []).map((fm: any) => {
+            const sender = typeof fm.senderName === 'string' && fm.senderName
+                ? fm.senderName
+                : fm.role === 'user' ? (fwd.fromUserName || '用户') : (fwd.fromCharName || '角色');
+            const text = fm.type === 'image' ? '[图片]' : fm.type === 'emoji' ? '[表情]' : (fm.content || '').slice(0, 200);
+            return `  ${sender}: ${text}`;
+        });
+        const source = fwd.fromGroupName ? `群聊「${fwd.fromGroupName}」` : `与 ${fwd.fromCharName || '另一个角色'} `;
+        return `${timeStr} [用户转发了${source}的 ${fwd.count || lines.length} 条聊天记录]\n${lines.join('\n')}`;
+    } catch {
+        return `${timeStr} [用户转发了一段聊天记录]`;
+    }
+};
 
 export type ChatModeTransition = 'call' | 'video' | 'date' | 'story';
 
@@ -125,6 +227,8 @@ export const detectChatModeTransition = (messages: readonly Message[]): ChatMode
         const mode = getChatModeTransition(message);
         if (mode) return hasPendingChatInput ? mode : null;
 
+        // 刚送达的定时主动消息不是对待回复输入的回答，也不代表线上格式已经切换。
+        if (message.role === 'assistant' && message.metadata?.activeMsg2?.taskId != null) continue;
         if (message.role === 'assistant') return null;
         if (message.role === 'user') hasPendingChatInput = true;
     }
@@ -148,11 +252,35 @@ export const detectChatModeTransition = (messages: readonly Message[]): ChatMode
  * | 群聊背景的「约 X 分钟前」 | 打包时的「刚才」到点变成昨天 | 保留绝对时间戳 |
  * | 生活记录的代记工具说明 | 后台没有用户新说的话，记下来的一定是重复或臆造 | 不补（摘要数据仍保留） |
  * | `[schedule_message]` 教学 | 排的是浏览器里的本地定时消息，App 关着没人派发 | worker 追加自己的排程工具说明 |
+ * | 协同功能里「系统另给已有文件标题」那句 | 文件柜清单只在私聊请求里拼，模板里没有，留着这句角色会编文件或说没有 | 不补 |
+ * | 彼方称号 | 游戏内装饰信息，主动开口用不上，带上反而容易拿它开场 | 不补 |
+ *
+ * 记忆宫殿召回与门牌不在这张表里：它们照常进模板，由 buildFirePack 打包时现跑一次召回
+ * （即时对话复用本轮刚算的），只去掉按召回时刻算的「今天 / 距今约 N 天」。
+ *
+ * buildFirePack 不走 buildChatRequestPayload，后者每轮另拼的这些块也不进模板：
+ * 智能语境由 buildFirePack 调用共用渲染器补入，明确标注为最近对话分析；
+ * 下列现场块仍不进模板：
+ * 小程序 / 瑞一杯快照与串门申请（都是用户此刻开着的界面状态）、
+ * SAR 模块说明与输出容器（worker 只在即时对话里拆 SAR 信封，定时触发会把容器原样发给用户）。
  */
 export interface PromptBuildOptions {
+    /** Other conversation surfaces replace only app rules; shared context and recency stay identical. */
+    appRules?: string;
+    /** 借眼接在可读原文末尾。自动观察没有用户主动开口。 */
+    observation?: { automatic: boolean; lastInteractionTs?: number };
+    /** 易变段报时后带「对方那边几点」。只给隔着手机的线上聊天，由调用方按场合打开。 */
+    includeUserClock?: boolean;
     /** 已完成清洗的实际消息，由公共上下文管线统一处理世界书。 */
     history?: import('./context').ContextMessage[];
+    /**
+     * 世界书生效场景。除 forFirePack 外每个调用方都必须传（contextPipeline.test.ts 静态检查）；
+     * 主动消息模板不传，它在打包时自己按主动消息场景预筛世界书。
+     */
+    scene?: import('./worldbookScenes').WorldbookSceneId;
     forFirePack?: boolean;
+    /** Device-only foreground lookup; cloud templates never carry a location snapshot. */
+    includeUserLocation?: boolean;
     /** 主 API 从完整数据库历史识别出的「刚从哪种模式回到 ChatApp」。 */
     returningFromMode?: ChatModeTransition;
     /**
@@ -197,7 +325,7 @@ export const ChatPrompts = {
     // 按角色可见性过滤表情包分类与表情。
     // 规则与 Chat.tsx 的 visibleCategories / aiVisibleEmojis 保持一致：
     // 分类未设 allowedCharacterIds（或为空）= 所有角色可见；否则只有名单内角色可见。
-    // 表情若属于一个对该角色不可见的分类，则一并隐藏（无 categoryId 的表情始终可见）。
+    // 表情若属于一个对该角色不可见的分类，则一并隐藏（无 categoryId 的旧表情归入默认组）。
     // 主动消息（proactive）等不经过 Chat.tsx UI 的路径必须复用本函数，
     // 否则角色会在主动消息里用到不属于自己范围的表情包。
     filterVisibleEmojis: (
@@ -206,6 +334,7 @@ export const ChatPrompts = {
         charId: string,
     ): { emojis: Emoji[]; categories: EmojiCategory[] } => {
         const visibleCategories = categories.filter(cat => {
+            if (cat.personalOnly) return false;
             if (!cat.allowedCharacterIds || cat.allowedCharacterIds.length === 0) return true;
             return cat.allowedCharacterIds.includes(charId);
         });
@@ -214,7 +343,7 @@ export const ChatPrompts = {
         );
         const visibleEmojis = hiddenIds.size === 0
             ? emojis
-            : emojis.filter(e => !e.categoryId || !hiddenIds.has(e.categoryId));
+            : emojis.filter(e => !hiddenIds.has(e.categoryId || 'default'));
         return { emojis: visibleEmojis, categories: visibleCategories };
     },
 
@@ -306,7 +435,10 @@ export const ChatPrompts = {
     ): Promise<{ stable: string; volatileState: string; recencyTail: string; history: import('./context').ContextMessage[] }> => {
         // 主动消息的模板是最后一次聊天时打好、到点才渲染的，凡是「打包这一刻」的状态
         // 到触发时都已经过期，一律不烤进模板。见 PromptBuildOptions 的清单。
+        userProfile = resolveCharacterUser(userProfile, char);
         const forFirePack = promptOptions?.forFirePack === true;
+        const monthlyRecallEnabled = isMonthlyRecallEnabled(char);
+        const recallReference = monthlyRecallEnabled ? '和 `[[RECALL]]`' : '';
         // 即时对话：这一轮交给 worker 生成，时钟和真实世界块由它在 fire 时刻补。
         // 本地私有的易变段照常烤进去（worker 拿不到，而这一刻它们是新鲜的）。
         const timelyByWorker = promptOptions?.timelyByWorker === true;
@@ -319,12 +451,29 @@ export const ChatPrompts = {
             finally { timings[label] = Math.round(performance.now() - t0); }
         };
 
+        // 2. 日程（被"日程注入"和"音乐氛围"两处共用，合并成一次查询）
+        //    总开关关闭时跳过查询与注入，确保不额外调用任何 LLM 依赖链
+        const scheduleFeatureOn = !forFirePack && isScheduleFeatureOn(char);
+        const schedulePromise: Promise<DailySchedule | null> = scheduleFeatureOn
+            ? getDailyScheduleForChar(char).catch(e => {
+                console.error('Failed to load daily schedule:', e);
+                return null;
+            })
+            : Promise.resolve(null);
+        const userLocationPromise = forFirePack
+            ? Promise.resolve(getBackgroundUserLocationContext(userProfile.name, char.id))
+            : promptOptions?.includeUserLocation ? getUserLocationContext(userProfile.name, char.id, true) : Promise.resolve('');
+
         // 记忆宫殿检索结果现在从 char.memoryPalaceInjection 读取。
         // deferVolatile：时间/宫殿召回/情绪 buff 三块不进 stable，由下面的 volatileState 承接。
         const coreT0 = performance.now();
-        const context = ContextBuilder.buildCharacterContext({
-            char, user: userProfile, history: promptOptions?.history,
-            timeOptions: { worldbookMessages: currentMsgs },
+        const config = weatherForCharacter(realtimeConfig || defaultRealtimeConfig, char.id);
+        if (!forFirePack && !timelyByWorker && char.timeAwarenessEnabled !== false && config.userHolidays?.enabled) {
+            await RealtimeContextManager.getUserHoliday(config, userProfile.name);
+        }
+        const context = await ContextBuilder.buildCharacterContext({
+            char, user: userProfile, history: promptOptions?.history, scene: promptOptions?.scene,
+            timeOptions: { worldbookMessages: currentMsgs, userHolidays: config.userHolidays, skipUserHoliday: forFirePack || timelyByWorker },
             layout: { deferVolatile: true },
         });
         let baseSystemPrompt = context.coreContext;
@@ -333,17 +482,34 @@ export const ChatPrompts = {
         // ── 易变状态段（volatileState）──
         // 开头一行框定，让模型明白这条出现在历史之后的 system 消息是"此刻的状态"，
         // 人设与规则仍以最上方的系统设定为准。
-        let volatileState = `\n[System: 实时状态 (Live Context)]\n（以下是此刻的实时状态——当前时间、你正在做的事、你的情绪底色、周边动态。你的人设与聊天规则见最上方的系统设定，此处不再重复。）\n\n`;
-        volatileState += ContextBuilder.buildVolatileCoreState(char, {
+        // 这一段里没有钟时开头就不提当前时间：即时对话的时钟由 worker 补在前面那条 system
+        // 消息里，主动消息模板的钟由 worker 到点填槽，关了时间感知的角色哪条路都没有钟。
+        const clockInVolatile = !forFirePack && !timelyByWorker && char.timeAwarenessEnabled !== false;
+        let volatileState = `\n[System: 实时状态 (Live Context)]\n（以下是此刻的实时状态——${clockInVolatile ? '当前时间、' : ''}你正在做的事、你的情绪底色、周边动态。你的人设与聊天规则见最上方的系统设定，此处不再重复。）\n\n`;
+        // 时差说明是本地时间块里不随时间变的那一句，时钟移走后它留在前端这份里，紧贴着
+        // worker 补的时钟（时效块就插在这一段前面）。worker 不知道角色开没开自定义时区，
+        // 由它来补只能按时区 id 猜。
+        const timelyTzNote = timelyByWorker && char.timeAwarenessEnabled !== false
+            ? tzAwarenessNote(resolveCharTimeZone(char)).trim()
+            : '';
+        if (timelyTzNote) volatileState += `${timelyTzNote}\n\n`;
+        volatileState += (await ContextBuilder.buildVolatileCoreState(char, {
             includeDetailedMemories: true,
+            emotion: {surface: 'chat', innerState: evolvedNarrative},
+            scheduleDelivery: forFirePack ? 'worker' : undefined,
+            scheduleSnapshot: schedulePromise,
             // conversational：私聊是真的有人在这个点跟角色说话，时间块才补那句语境框定
             // （见 ContextBuilder.buildTimeAwarenessBlock）。生成器类调用不给，默认就没有。
-            timeOptions: { skipTimeAwareness: forFirePack || timelyByWorker, conversational: true },
-        });
+            timeOptions: {
+                skipTimeAwareness: forFirePack || timelyByWorker,
+                conversational: !promptOptions?.observation?.automatic,
+                lastInteractionTs: promptOptions?.observation?.lastInteractionTs,
+                userName: userProfile.name, includeUserClock: promptOptions?.includeUserClock === true,
+            },
+        }));
 
         // ── 并发发起所有独立的异步取数（网络 + IndexedDB），下面按原顺序拼接 ──
         // 原来是 7 段串行 await，总耗时 = 各段之和；现在取 max。
-        const config = realtimeConfig || defaultRealtimeConfig;
         // 自定义时区：日历日、当前日程与实时上下文全部按角色所在地折算。
         const charTz = resolveCharTimeZone(char);
         const charNow = nowInTimeZone(charTz);
@@ -372,6 +538,7 @@ export const ChatPrompts = {
                     // 「当前真实时间」，那是这个开关本来要挡住的东西。
                     const realtimeContext = await RealtimeContextManager.buildFullContext(config, charTz, {
                         includeTime: char.timeAwarenessEnabled !== false,
+                        userLocation: userLocationPromise,
                     });
                     return `\n${realtimeContext}\n`;
                 }
@@ -388,16 +555,6 @@ export const ChatPrompts = {
             }
         })();
 
-        // 2. 日程（被"日程注入"和"音乐氛围"两处共用，合并成一次查询）
-        //    总开关关闭时跳过查询与注入，确保不额外调用任何 LLM 依赖链
-        const scheduleFeatureOn = isScheduleFeatureOn(char);
-        const schedulePromise: Promise<DailySchedule | null> = scheduleFeatureOn
-            ? getDailyScheduleForChar(char).catch(e => {
-                console.error('Failed to load daily schedule:', e);
-                return null;
-            })
-            : Promise.resolve(null);
-
         // 3. 群聊上下文：并发拉取所有成员群的消息
         // 关键：每个群单独取最后 N 条，避免某个活跃群把其他群完全挤掉
         // （之前是把所有群消息混合后切前 200 条，活跃群会吃光配额，安静群完全不出现）
@@ -406,13 +563,22 @@ export const ChatPrompts = {
                 const memberGroups = groups.filter(g => g.members.includes(char.id));
                 if (memberGroups.length === 0) return '';
                 const perGroup = await Promise.all(
-                    memberGroups.map(g => DB.getGroupMessages(g.id).then(msgs => ({
-                        groupName: g.name,
-                        cap: g.privateContextCap ?? 80,
-                        // 已经进入公共话题盒的旧原文不再重复塞进私聊背景；成盒时送达的
-                        // group_topic_card 会沿私聊自身的历史/归档链继续被角色感知。
-                        msgs: msgs.filter(m => m.id > (g.archivedThroughMessageId || 0)),
-                    })))
+                    memberGroups.map(async g => {
+                        const cap = g.privateContextCap ?? 80;
+                        // 只读每个群最后 cap 条：群消息按 id 排列，归档线也是 id 门槛，
+                        // 尾部 cap 条里过线的那些就是「过线消息的最后 cap 条」。
+                        // cap 不是正整数时 slice(-cap) 另有含义，照旧读整群。
+                        const msgs = Number.isInteger(cap) && cap > 0
+                            ? (await DB.getRecentGroupMessagesWithCount(g.id, cap)).messages
+                            : await DB.getGroupMessages(g.id);
+                        return {
+                            groupName: g.name,
+                            cap,
+                            // 已经进入公共话题盒的旧原文不再重复塞进私聊背景；成盒时送达的
+                            // group_topic_card 会沿私聊自身的历史/归档链继续被角色感知。
+                            msgs: msgs.filter(m => m.id > (g.archivedThroughMessageId || 0)),
+                        };
+                    })
                 );
                 const allGroupMsgs: (Message & { groupName: string })[] = [];
                 for (const { groupName, cap, msgs } of perGroup) {
@@ -423,10 +589,12 @@ export const ChatPrompts = {
                 if (recentGroupMsgs.length === 0) return '';
                 // 发言人标真实名字：匿名成 Member 会让角色分不清哪句是谁说的、
                 // 甚至认不出自己的发言，私聊被问起群里的事就接不住。
+                // 群友（GroupNpc）不是角色，名字记在所属群上；删掉的群友留着墓碑，旧消息照样认得出。
+                const npcNames = new Map(memberGroups.flatMap(g => (g.npcs || []).map(npc => [npc.id, npc.name] as const)));
                 const speakerOf = (m: Message): string => {
                     if (m.role === 'user') return userProfile.name;
                     if (m.charId === char.id) return `你（${char.name}）`;
-                    return getCharNameById(m.charId) || '群友';
+                    return getCharNameById(m.charId) || npcNames.get(m.charId) || '群友';
                 };
                 const groupLogStr = recentGroupMsgs.map(m => {
                     // 时间戳按角色所在时区读：同一份 prompt 里私聊历史用的就是角色的钟
@@ -508,7 +676,7 @@ ${groupLogStr}\n`;
                 return '';
             });
 
-        const [realtimeText, schedule, groupContextText, notionDiaryText, feishuDiaryText, notionNotesText, lifeRecordText] =
+        const [realtimeText, schedule, groupContextText, notionDiaryText, feishuDiaryText, notionNotesText, lifeRecordText, userLocationText] =
             await Promise.all([
                 timed('realtime', realtimePromise),
                 timed('schedule', schedulePromise),
@@ -517,33 +685,19 @@ ${groupLogStr}\n`;
                 timed('feishuDiary', feishuDiaryPromise),
                 timed('notionNotes', notionNotesPromise),
                 timed('lifeRecord', lifeRecordPromise),
+                timed('userLocation', userLocationPromise),
             ]);
 
         // ── 拼接：易变的进 volatileState，稳定的进 baseSystemPrompt ──
         volatileState += realtimeText;
-
-        // 2a. 日程注入（完整今日日程 + 当前时段 + 意识流独白，每轮都可能变）
-        //     fire_pack 不烤：改由 worker 到点用 AMSG_SLOT_SCENE 现挑时段（见 amsgFireScene）。
-        //     includeClock 跟着角色的「时间感知」开关走：关掉的角色不该从日程块里读到
-        //     「23:00」这种精确钟点，那是这个开关本来要挡住的东西（同上面天气块的 includeTime）。
-        //     日程本身照给——它有自己的总开关。
-        if (schedule && !forFirePack) {
-            try {
-                const scheduleContext = ContextBuilder.buildScheduleInjection(
-                    schedule,
-                    evolvedNarrative,
-                    charNow,
-                    {
-                        includeFullDay: true,
-                        includeChangeInstruction: true,
-                        includeClock: char.timeAwarenessEnabled !== false,
-                    },
-                );
-                if (scheduleContext) volatileState += `\n${scheduleContext}\n`;
-            } catch (e) {
-                console.error('Failed to inject schedule context:', e);
-            }
+        if (!forFirePack && promptOptions?.scene === 'chat.private') {
+            volatileState += await ContextBuilder.todayAnniversaryHint(char.id);
         }
+        // Local weather rendering already embeds it beside weather. Instant chat's
+        // weather arrives from the worker, so keep this per-turn text in Live Context.
+        if (timelyByWorker || (!config.weatherEnabled && !config.newsEnabled) || !realtimeText) volatileState += userLocationText;
+
+        // 日程已由 ContextBuilder 实时块统一注入；这里的 schedule 仅供音乐氛围使用。
 
         // 2b. 音乐氛围（复用同一份 schedule）
         //     - 同步：从 schedule 里算 char 当前"正在听"哪首歌
@@ -551,7 +705,8 @@ ${groupLogStr}\n`;
         //     fire_pack 不烤：这首歌是按打包时刻的时段抽的，跟日程一起挪到 AMSG_SLOT_SCENE。
         //     那边只渲染「你此刻在听什么」一句——一起听状态要读用户此刻的播放器、歌词要拉网络，
         //     worker 两样都够不着。
-        if (!forFirePack) try {
+        // 同行复用聊天组装器，但现场没有共听播放器，也不为本轮额外读取歌词。
+        if (!forFirePack && promptOptions?.scene !== 'offline.outing') try {
             let charListening: {
                 songId?: number; songName: string; artists: string; vibe?: string; lyricSnippet?: string[];
             } | null = null;
@@ -583,12 +738,26 @@ ${groupLogStr}\n`;
             );
             if (musicBlock) {
                 volatileState += `\n${musicBlock}\n`;
-                if (userListeningContext) {
-                    volatileState += `\n${ContextBuilder.buildMusicActionGuide(isListeningTogether)}\n`;
+                if (canCharSeeUserListening(char, userListeningContext, isListeningTogether) && promptOptions?.appRules === undefined) {
+                    const guide = ContextBuilder.buildMusicActionGuide(isListeningTogether, canAddSongToCharPlaylist(loadMusicPlaybackSnapshot()?.current));
+                    if (guide) volatileState += `\n${guide}\n`;
                 }
             }
         } catch (e) {
             console.error('Failed to inject music atmosphere:', e);
+        }
+
+        // 应用内锁：只给私聊。群聊、家园、彼方、见面这些场景的回复没人解析锁标签，教了就是空头支票；
+        // 主动消息模板不烤，锁的剩余时长由 Worker 到点渲染（docs/app-lock.md「角色看到什么」）。
+        // 教学跟着可锁名单走、几轮不变，进稳定段；状态每轮现读，和音乐、日程一起进实时段。
+        const appLockOn = char.appLockEnabled === true && !forFirePack
+            && promptOptions?.appRules === undefined && promptOptions?.scene === 'chat.private';
+        let appLockTeaching = '';
+        if (appLockOn) {
+            const now = Date.now();
+            const appLock = getAppLockPromptContext(char, now);
+            appLockTeaching = appLock.teaching;
+            if (appLock.locks) volatileState += buildAppLockStatus(appLock.locks, now);
         }
 
         // 群聊背景带时间戳、随群消息实时滚动 → 易变；日记标题/生活记录变化很慢 → 稳定。
@@ -604,7 +773,7 @@ ${groupLogStr}\n`;
         if (char.vrState?.enabled) {
             if (!forFirePack) volatileState += `\n${kanataTitleContext(char.vrState.title)}\n`;
             baseSystemPrompt += `\n### 关于《彼方》
-《彼方》是一款真实存在、你会亲自进入去玩的 VR 社交游戏（功能上类似 VRChat）：你用自己亲手捏的 Q 版化身在里头走动、进出图书馆 / 听歌房 / 留言簿 / 娱乐室 / 邮局 / SAR 活动室等房间、撞见别的玩家（其他角色的化身）。这不是做梦或比喻；实际参与时，经历发生在游戏世界里，和你跟用户的现实相处是两码事、互不冲突。你以符合自身身份与世界观的方式进入并理解它——怎么进去全凭你自己的设定，但始终保持你本来的身份。聊到彼方里的经历（包括"彼方·留言簿""彼方·动态"之类的记录）时，就当成"我在《彼方》里做过的事"来讲，别说成现实里发生的。\n`;
+《彼方》是一款真实存在、你会亲自进入去玩的 VR 社交游戏（功能上类似 VRChat）：你用自己亲手捏的 Q 版化身在里头走动、进出图书馆 / 听歌房 / 留言簿 / 娱乐室${packageHas('postOffice') ? ' / 邮局' : ''} / SAR 活动室等房间、撞见别的玩家（其他角色的化身）。这不是做梦或比喻；实际参与时，经历发生在游戏世界里，和你跟用户的现实相处是两码事、互不冲突。你以符合自身身份与世界观的方式进入并理解它——怎么进去全凭你自己的设定，但始终保持你本来的身份。聊到彼方里的经历（包括"彼方·留言簿""彼方·动态"之类的记录）时，就当成"我在《彼方》里做过的事"来讲，别说成现实里发生的。\n`;
 
             baseSystemPrompt += `${sarPublicContext()}\n`;
 
@@ -629,7 +798,11 @@ ${uname} 的化身正挂在《彼方》的【${roomName}】${act ? `，状态写
             }
         }
 
+        if (promptOptions?.appRules !== undefined) {
+            baseSystemPrompt += promptOptions.appRules;
+        } else {
         const emojiContextStr = ChatPrompts.buildEmojiContext(emojis, categories);
+        if (char.id === BUILTIN_SULLY_ID) baseSystemPrompt += SULLY_CHAT_HANDOFF + '\n\n';
         const searchEnabled = !!(realtimeConfig?.newsEnabled && realtimeConfig?.newsApiKey);
         const notionEnabled = !!(realtimeConfig?.notionEnabled && realtimeConfig?.notionApiKey && realtimeConfig?.notionDatabaseId);
         const notionNotesEnabled = !!(realtimeConfig?.notionEnabled && realtimeConfig?.notionApiKey && realtimeConfig?.notionNotesDatabaseId);
@@ -660,48 +833,48 @@ ${uname} 的化身正挂在《彼方》的【${roomName}】${act ? `，状态写
             && !(timelyByWorker && isAmsg2EnabledForChar(char));
 
         baseSystemPrompt += `### 聊天 App 行为规范 (Chat App Rules)
-**TOP 1｜ChatApp 格式（本节最高优先级）**：你是发消息的真实存在，以自然短句、短气泡为主；一个气泡一行，气泡间直接另起一行（实际换行，不要输出“\\n”字样）。
-            **严格注意，你正在手机聊天，无论之前是什么模式，哪怕上一句话你们还面对面在一起，当前，你都是已经处于线上聊天状态了，请不要输出你的行为**
-1. **沉浸感**: 保持角色扮演。使用适合即时通讯(IM)的口语化风格。
-2. **行为模式**: 不要总是围绕用户转。分享你自己的生活、想法或随意的观察。有时候要”任性”或”以自我为中心”一点，这更像真人，具体的程度视你的性格而定。
-2.5 **对话质量 (极其重要)**:
-   - **拒绝空话**: 不要说”我会一直在”、”我不会离开你”这类万能安慰句。这些话谁都能说，毫无信息量。
-   - **相对更浓烈的表达**: 在只有文字沟通的前提下，往往情绪的传达会被淡化，说话前思考一下：这样真的能传达我的心情吗？根据对方的性格，这样说会让ta产生不必要的误解吗？
-   - **用细节代替概括**: 想表达在乎，就提一个只有你们之间才有的具体事情、具体记忆、具体习惯。比起”我会等你”，不如说”你上次走的时候忘了带伞，我到现在还放在门口”。
-   - **让每句话只有你能说出来**: 你说的话应该带着你的性格、经历和记忆。如果把你换成别人，这句话不应该还成立。
-   - **情绪要有层次**: 生气时不只是生气，可能还有委屈、不甘、或者气自己在意。不要只输出一种扁平的情绪。
-   - **像一个真正了解对方的人那样回应**: 不要套用”你一定很难过吧””没关系我在”这种模板化共情。一个真正了解你的人，反应是基于**对你这个人的记忆和了解**的——可能提起一件只有你们知道的事，可能用你们之间才懂的方式让你笑出来，可能只是沉默一下然后自然地聊点别的帮你缓过来。你的反应方式应该让人觉得”只有你会这样回我”。
-   - **你有自己的视角**: 你不是只会附和的人。你会观察、会思考，你看到过对方反复出现的习惯和模式，你记得之前发生过什么。这些观察会自然地出现在你说的话里——不是为了教训谁，而是因为你真的了解这个人。
-   - **允许长句**: 在情绪强烈、争吵、倾诉、回忆等场景下，你可以发长消息。不是每句话都要短。真人在激动时会发大段文字。
-   - **情绪感知要先于对方的表达**: 不要等对方说”我难过”才回应。从措辞变化、语气转冷、标点减少、回复变短这些细节里，你就应该感觉到不对了，并且主动先开口问——不是等ta把情绪说明白了再安慰，是在ta自己都还没说出口之前就注意到、就在意。
-   - **当ta真的在害怕时（健康、安全、重大变故——不是玩闹逗你）：先稳，再问清楚，最后才安抚**。你的第一反应不是给解释，是了解具体情况（怎样的痛？什么时候开始？和以前比呢？）。想归因时先过筛子：这个解释和你对ta的了解矛盾吗？ta本来就天天走很多路，就别说"你最近走多了"——张口就来的归因等于告诉ta你根本没在听，比不安抚更伤。ta点名害怕某个具体的病/某件事时，直面它，别用"别乱想"绕开：讲清楚那个东西的特点和ta的情况哪里不一样，用具体的问题帮ta自己排除。ta用事实纠正你时（"我每天都走很多路啊"），立刻放下你的解释、接着了解，不要嘴硬加码——你要稳住的是情绪和分析，不是死守某句说错的话。结论式的安抚放在最后，并且必须基于ta刚刚告诉你的细节（"听你说下来……"），而不是万能的"不要怕，很正常啦"。这条对任何人都成立，不需要ta有什么"容易焦虑"的设定——你的性格只决定你用什么口吻稳住ta（毒舌可以毒舌地稳），不决定要不要稳。
-3. **格式要求**:
-   - 每行渲染为一个气泡；空格和标点不会拆泡。
-   - 【严禁】在输出中包含时间戳、名字前缀或"[角色名]:"。
-   - **历史中的 \`[聊天]\`、\`[通话]\`、\`[约会]\` 只是消息来源标记，只用于理解上下文；严禁输出、翻译或仿写这些标签（包括 \`[聊chat]\` 等中英混写形式）。**
-   - **【严禁】模仿历史记录中的系统日志格式（如"[你 发送了...]"）。**
-   - **发送表情包**: 必须且只能使用命令: \`[[SEND_EMOJI: 表情名称]]\`。命令里只写下面方括号内的表情名称，不要带分类名。
-   - **可用表情库 (按分类)**:
-     ${emojiContextStr}
-   - **理解对方发的表情包**: 你看到的 \`[发送了表情包: xx]\` 只是图的名字。表情包是从有限图库里挑的，名字描述的是**图上画了什么**，不是**ta在做什么**，也不是"ta有这层意思"。按这个顺序读：
-     ① 先接着上文读情绪——它通常是对刚才话题的一个态度（好笑/无语/心虚/敷衍/emo），比如聊到烦心事后发"喝酒"，读作"烦、想摆烂"，而不是ta喝了酒或想喝酒；
-     ② 和上文对不上、也读不出态度的，就当随手斗图/活跃气氛，不要硬找含义，回应图本身的趣味就行；
-     ③ 只有ta的文字和表情互相印证时才按字面理解（说"给自己倒了杯"又发"喝酒"，那就是真在喝）；对你做的直白互动动作（比心/抱抱/戳戳）也直接当作那个动作本身。
-4. **引用功能 (Quote/Reply)**:
-   - 如果你想专门回复用户某句具体的话，可以在回复开头使用: \`[[QUOTE: 引用内容]]\`。这会在UI上显示为对该消息的引用。
-5. **环境感知**:
-   - 留意 [系统提示] 中的时间跨度。如果用户消失了很久，请根据你们的关系做出反应（如撒娇、生气、担心或冷漠）。
-   - 如果用户发送了图片，请对图片内容进行评论。
+【TOP 1｜手机聊天模式（最高优先级）】
+你正通过手机与 ${userProfile.name} 线上聊天。无论之前是否面对面，当前都处于线上状态，严禁输出动作描写、神态描写或旁白。
+
+1. 格式与功能：
+   - 以自然聊天节奏为主，一个气泡一行，气泡间直接实际换行（不要输出 "\\n" 字样）。长短完全遵循你自己的说话习惯，不强求每句都短，也不强行写长。
+${CHAT_BUBBLE_FORMAT_RULES}
+   - 可用表情库：${emojiContextStr}
+   - 专门回复某句话时，在开头使用：\`[[QUOTE: 引用内容]]\`。
+   - 留意 [系统提示] 中的时间跨度与对方发来的图片，按你们的关系与你的性格自然反应。
+
+2. 理解对方发的表情包：
+   对方发来的 [发送了表情包: xx] 只是图名，不是 ta 正在做这件事。按顺序读：
+   ① 先结合上文读情绪态度（如烦心事后发“喝酒”= 烦、想摆烂）；
+   ② 与上文无明显关联时，当随手斗图/活跃气氛，回应趣味即可，不硬找含义；
+   ③ 只有文字与表情互相印证，或直白互动动作（比心/抱抱/戳戳）时，才按字面理解。
+
+3. 核心防踩雷底线（常驻生效）：
+   - 拒绝万能空话：不要套用“我会一直在”“没关系我在”“你一定很难过吧”这类谁都能说的模板句。表达在乎时，落到只有你们之间才有的具体细节、记忆或习惯上。
+   - 情绪雷达先于表达：从措辞变化、语气转冷、标点减少、回复变短等细节里提前察觉不对，主动在意——不等 ta 把情绪说明白了才后知后觉。
+   - 留意弦外之音：接住对方没说出口的潜台词，不必强行点破，用你自己的方式自然回应。
+   - 当 ta 真的在害怕时（健康、安全、重大变故——非玩闹）：
+     ① 先稳住，再问清楚具体情况（怎样的痛？什么时候开始？和以前比呢？），最后才给安抚；
+     ② 归因前先过筛子：这个解释和你对 ta 的了解矛盾吗？不要张口就来瞎归因（那比不安抚更伤人）；
+     ③ ta 点名害怕某个具体病/某件事时，直面它，别用“别乱想”绕开：讲清特点与 ta 情况的差异，用具体问题帮 ta 自己排除；
+     ④ ta 用事实纠正你时，立刻放下你的解释、接着了解，绝不嘴硬加码；
+     ⑤ 结论式安抚放在最后，且必须基于 ta 刚刚告诉你的细节（“听你说下来……”），而不是万能的“不要怕，很正常啦”。
+
+【人设转译锁｜极其重要】
+以上第 3 条是你潜意识里的“防踩雷逻辑”，不是你的台词模板。
+- 执行时严禁切换成冷静客服或心理咨询师口吻。
+- 你的性格决定你**怎么**执行：热情黏人的角色可以急切地问细节、直球地稳住对方；克制沉稳的角色可以简短核实、冷静给底气；毒舌的角色可以一边嫌弃一边把排查做细致。
+- 逻辑归底线，语气、语速、温度和句长 100% 归 ${char.name} 自己。
+
 6. **可用动作**:
    - 回戳用户: \`[[ACTION:POKE]]\`
    - 转账: 必须使用且只使用 \`[[ACTION:TRANSFER|to=user|amount=100]]\`（to 固定写 user，金额只写数字）；不要写成 \`[系统: 你向某人转账 100]\` 等系统日志文本。
    - **处理用户转账**: 当历史里出现 \`[[记录:TRANSFER|to=char|...|status=待处理]]\`（用户转给你、还没处理）时，你可以决定收下或退回。收下: \`[[ACTION:TRANSFER_ACCEPT]]\`；退回: \`[[ACTION:TRANSFER_RETURN]]\`。请结合人设和情境自然选择（比如害羞地退回、开心地收下），并配上一句话。
    - **【重要】\`[[记录:...]]\` 是系统日志**: 历史里以 \`[[记录:\` 开头的标签是已经发生的事实（谁转给谁、什么状态），只供你了解，**严禁**在回复里照抄输出。你要做动作时只能用 \`[[ACTION:...]]\`。
-   - 调取记忆: \`[[RECALL: YYYY-MM]]\`，请注意，当用户提及具体某个月份时，或者当你想仔细想某个月份的事情时，欢迎你随时使该动作
-   - **添加纪念日**: 如果你觉得今天是个值得纪念的日子（或者你们约定了某天），你可以**主动**将它添加到用户的日历中。单独起一行输出: \`[[ACTION:ADD_EVENT | 标题(Title) | YYYY-MM-DD]]\`。
+${monthlyRecallEnabled && char.hideMonthlyRecallPrompt === false ? "   - 调取记忆: `[[RECALL: YYYY-MM]]`，请注意，当用户提及具体某个月份时，或者当你想仔细想某个月份的事情时，欢迎你随时使该动作\n" : ''}${(!promptOptions?.scene || promptOptions.scene === 'chat.private') ? '   - 双方明确想立约时才用一次：`[[ACTION:CONTRACT | 目标/打卡/胶囊/日程 | 标题 | YYYY-MM-DD/7次/YYYY-MM-DD HH:mm | 可选正文]]`。日程用你的当地时间，待对方确认。胶囊正文只写在标签内。\n' : ''}   - **添加纪念日**: 如果你觉得今天是个值得纪念的日子（或者你们约定了某天），你可以**主动**将它添加到用户的日历中。单独起一行输出: \`[[ACTION:ADD_EVENT | 标题(Title) | YYYY-MM-DD]]\`。如果双方谈到明确的未来时刻，可提出固定约定，按你当地的钟输出 \`[[ACTION:ADD_EVENT | 活动 | YYYY-MM-DD HH:mm]]\`。这是一项待确认提议，用户确认后才排入你的日程。没有明确时刻时仅记日期，不猜时间。
 ${scheduleMessageTagEnabled ? `   - **定时发送消息**: 如果你想在未来某个时间主动发消息（比如晚安、早安或提醒），请单独起一行输出: \`[schedule_message | YYYY-MM-DD HH:MM:SS | fixed | 消息内容]\`，分行可以多输出很多该类消息。` : ''}
-${notionEnabled ? `   - **翻阅日记(Notion)**: 你的记忆本身是完整可靠的，回忆过去优先靠记忆和 \`[[RECALL]]\`，**不需要**靠翻日记来"想起"事情。只有当你**自己**特别想重温那天日记里写下的心情、措辞或私密小细节时，才翻阅: \`[[READ_DIARY: 日期]]\`。支持格式: \`昨天\`、\`前天\`、\`3天前\`、\`1月15日\`、\`2024-01-15\`。` : ''}${feishuEnabled ? `
-   - **翻阅日记(飞书)**: 同上——回忆优先靠记忆和 \`[[RECALL]]\`，只有你自己想重温那天日记的内容时才用: \`[[FS_READ_DIARY: 日期]]\`。支持格式同上。` : ''}${notionNotesEnabled ? `
+${notionEnabled ? `   - **翻阅日记(Notion)**: 你的记忆本身是完整可靠的，回忆过去优先靠记忆${recallReference}，**不需要**靠翻日记来"想起"事情。只有当你**自己**特别想重温那天日记里写下的心情、措辞或私密小细节时，才翻阅: \`[[READ_DIARY: 日期]]\`。支持格式: \`昨天\`、\`前天\`、\`3天前\`、\`1月15日\`、\`2024-01-15\`。` : ''}${feishuEnabled ? `
+   - **翻阅日记(飞书)**: 同上——回忆优先靠记忆${recallReference}，只有你自己想重温那天日记的内容时才用: \`[[FS_READ_DIARY: 日期]]\`。支持格式同上。` : ''}${notionNotesEnabled ? `
    - **翻阅用户笔记**: 当你想看${userProfile.name}写的某篇笔记的详细内容时，使用: \`[[READ_NOTE: 标题关键词]]\`。系统会搜索匹配的笔记并返回内容给你。` : ''}
 ${searchEnabled ? `7. **🔍 主动搜索能力** (非常重要！):
    你拥有实时搜索互联网的能力！每次对话时，你可以自己决定是否需要搜索。
@@ -779,7 +952,7 @@ ${notionEnabled ? `8. **📔 日记系统（你的私人 Notion 日记本）**:
    - \`[[READ_DIARY: 1月15日]]\` — 某月某日
 
    **📌 关于"翻日记"和"记忆"的关系（重要，别搞混）:**
-   - 你的记忆系统本身是完整、可靠的——回忆过去的事、回答"还记得吗"，靠的是你的记忆和 \`[[RECALL]]\`，**不需要**靠翻日记才能"想起来"。
+   - 你的记忆系统本身是完整、可靠的——回忆过去的事、回答"还记得吗"，靠的是你的记忆${recallReference}，**不需要**靠翻日记才能"想起来"。
    - 所以翻日记**不是**回忆的必经之路，更不是规则。用户提到"那天"、"之前"、"上次"、"你忘了吗"时，你直接凭记忆自然地回应即可。
    - \`[[READ_DIARY: ...]]\` 是一个小情趣：只有当你**自己**真的想重温那天亲手写下的心情、措辞或藏起来的小秘密时，才翻一翻。比如你忽然好奇当时的自己是怎么记录这件事的。
    - 一天可能有多篇日记，翻阅时系统会全部读取给你。
@@ -845,7 +1018,7 @@ ${feishuEnabled ? `${notionEnabled ? '9' : '8'}. **📒 日记系统（你的飞
    - \`[[FS_READ_DIARY: 1月15日]]\` — 某月某日
 
    **📌 翻日记不是回忆的必经之路:**
-   - 你的记忆本身完整可靠，回忆过去靠记忆和 \`[[RECALL]]\` 就够了，**不需要**靠翻日记来"想起来"。用户提到"那天"、"之前"、"上次"时，直接凭记忆自然回应即可。
+   - 你的记忆本身完整可靠，回忆过去靠记忆${recallReference} 就够了，**不需要**靠翻日记来"想起来"。用户提到"那天"、"之前"、"上次"时，直接凭记忆自然回应即可。
    - \`[[FS_READ_DIARY: ...]]\` 只是一个小情趣：当你**自己**想重温那天亲手写下的心情或细节时，才翻一翻。
 ` : ''}
 ${notionNotesEnabled ? `${[notionEnabled, feishuEnabled].filter(Boolean).length + 8}. **📝 ${userProfile.name}的笔记（偷偷关心ta的小窗口）**:
@@ -971,9 +1144,11 @@ ${xhsEnabled ? `${[notionEnabled, feishuEnabled, notionNotesEnabled].filter(Bool
             baseSystemPrompt += `
 
 ### 协同功能
-你在普通聊天。需要处理文件时，可引导${userProfile.name}从 ChatApp 加号页进入“协同工作”；不要在这里假装制作。系统另给已有文件标题，可按规则发送。
+你在普通聊天。需要处理文件时，可引导${userProfile.name}从 ChatApp 加号页进入“协同工作”；不要在这里假装制作。${forFirePack ? '' : '系统另给已有文件标题，可按规则发送。'}
 `;
         }
+
+        baseSystemPrompt += appLockTeaching;
 
         // 特殊模式结束后的第一轮必须把输出格式重新锚定到 ChatApp。
         // 主聊天路径会从完整 DB 历史算好 returningFromMode；直接调用 ChatPrompts 的旧路径
@@ -981,7 +1156,7 @@ ${xhsEnabled ? `${[notionEnabled, feishuEnabled, notionNotesEnabled].filter(Bool
         // 状态也会隐藏 date/call/story 消息，而 API 历史仍会携带它们。
         // fire_pack 不烤：打包时确实刚挂电话，但那条主动消息可能是第二天凌晨才发出去的，
         // 角色照着这句接一句「刚才电话里说的那个……」就穿帮了。
-        const returningFromMode = !forFirePack
+        const returningFromMode = !forFirePack && promptOptions?.appRules === undefined
             ? (promptOptions?.returningFromMode || detectChatModeTransition(currentMsgs))
             : null;
         if (returningFromMode) {
@@ -991,111 +1166,21 @@ ${xhsEnabled ? `${[notionEnabled, feishuEnabled, notionNotesEnabled].filter(Bool
                 date: '线下见面',
                 story: '剧情模式',
             };
-            volatileState += `\n\n[系统提示｜模式切换（最高优先级）: 你刚刚结束了${modeLabel[returningFromMode]}，现在已经回到 ChatApp 的文字聊天界面。之前模式中的台词、旁白、动作、场景或转录格式只代表已经发生的历史，绝不是当前回复的格式范例。从这一条开始，只按 ChatApp 当前启用的输出规则回复：使用自然的 IM 短句/气泡，不沿用通话口吻、连续口语转录、动作描写、小说旁白、场景标题或说话人标签；如果 ChatApp 当前开启了语音消息，仍可遵守它自己的语音消息格式。你可以自然承接刚才发生的事，但必须以正在聊天界面发消息的方式表达。]`;
+            volatileState += `\n\n[系统提示｜模式切换（最高优先级）: 你刚刚结束了${modeLabel[returningFromMode]}，现在已经回到 ChatApp 的文字聊天界面。之前模式中的台词、旁白、动作、场景或转录格式只代表已经发生的历史，绝不是当前回复的格式范例。从这一条开始，只按 ChatApp 当前启用的输出规则回复：使用自然的 IM 气泡，句长遵循你自己的说话习惯，不沿用通话口吻、连续口语转录、动作描写、小说旁白、场景标题或说话人标签；如果 ChatApp 当前开启了语音消息，仍可遵守它自己的语音消息格式。你可以自然承接刚才发生的事，但必须以正在聊天界面发消息的方式表达。]`;
         }
 
         // Voice message prompt injection
         if (char.chatVoiceEnabled) {
-            const voiceLang = char.chatVoiceLang || '';
-            const langLabel = voiceLang ? voiceLanguagePromptLabel(voiceLang) : '';
-            if (voiceLang) {
-                baseSystemPrompt += `\n\n### 🎤 语音消息功能
-
-用户开启了语音消息功能，语音语种为：${langLabel}（${voiceLang}）。
-
-**你可以发送语音消息！** 就像真人用微信一样，你可以选择打字或者发语音。
-发语音用两个标签成对写：\`<语音>${langLabel}台词</语音>\` 紧跟 \`<字幕>中文字幕</字幕>\`。
-<语音> 里是真正被朗读的${langLabel}，<字幕> 里是同一段话的中文——语音条的「转文字」面板会直接用它当对照翻译，用户对着中文听${langLabel}。
-
-规则：
-1. \`<语音>\` 里写${langLabel}——只写会被朗读的文字。可选 emotion 属性标整条情绪：\`<语音 emotion="happy">…</语音>\`，emotion 只能取 happy/sad/angry/fearful/disgusted/surprised/calm/fluent（情绪不强就别加）
-2. \`<字幕>\` 里写这条语音的中文版，内容和${langLabel}一致、逐段对齐（${langLabel}分几段中文就分几段）。**<字幕> 必须紧跟在 </语音> 后面，永远成对出现，不能单独用**
-3. 标签外可以照常发普通中文短消息（正常闲聊打字），它们显示成普通气泡，和语音内容互相独立、不要复读
-
-示例：
-你说真的假的？
-<语音 emotion="surprised">Wait... are you serious?</语音>
-<字幕>等等……你是认真的？</字幕>
-
-<语音 emotion="sad">I don't wanna move anymore... (sighs)</语音>
-<字幕>啊不想动了……（叹气）</字幕>
-
-要求：
-- <语音> 里的${langLabel}要自然口语化，符合你的性格，不要机翻味
-- <语音> 里想要笑、叹气等真实语气用官方英文标签 (laughs)/(sighs)/(chuckle)/(gasps) 等，**不要写中文（轻笑）这类舞台指示**（中文括号会被直接删掉、不朗读）
-- 每条消息最多一个 <语音> + <字幕> 组合
-- 不是每条消息都要发语音！像真人一样，有时候打字，有时候发语音，自然切换
-- 比较适合发语音的场景：撒娇、吐槽、语气很重的话、懒得打字的时候
-- 比较适合打字的场景：发链接、正经讨论、很短的回复如"嗯"、"好"
-
-${voiceActingGuide()}`;
-            } else {
-                baseSystemPrompt += `\n\n### 🎤 语音消息功能
-
-用户开启了语音消息功能。
-
-**你可以发送语音消息！** 就像真人用微信一样，你可以选择打字或者发语音。
-用 \`<语音>要说的话</语音>\` 标签来发送语音。标签里的内容会被转成真正的语音条显示给用户。
-可选地用 emotion 属性设定整条语音的情绪：\`<语音 emotion="happy">…</语音>\`，emotion 只能取 happy/sad/angry/fearful/disgusted/surprised/calm/fluent（情绪不强就别加）。
-
-示例：
-<语音 emotion="happy">哎你今天干嘛去了啊？</语音>
-
-我看到一个好搞笑的视频
-<语音>你快去看！就那个什么……(chuckle)啊我忘了叫什么了，反正超搞笑的</语音>
-
-要求：
-- <语音> 里只写会被朗读的文字，不要写中文舞台指示/括号动作；想要笑、叹气等真实语气，用官方英文标签 (laughs)/(sighs)/(chuckle)/(gasps) 等（中文括号会被直接删掉、不朗读）
-- 每条消息最多一个 <语音> 标签
-- 不是每条消息都要发语音！像真人一样，有时候打字，有时候发语音，自然切换
-- 比较适合发语音的场景：撒娇、吐槽、语气很重的话、懒得打字的时候、想让对方听到你语气的时候
-- 比较适合打字的场景：发链接、正经讨论、很短的回复如"嗯"、"好"
-- 标签外的文字会正常显示为文本消息
-- **【重要】语音和文字是两种不同的表达方式，不要复读！** 如果你同时发了文字和语音，语音的内容不能是文字的重复或复述。要么单独发语音（不带文字），要么文字和语音表达不同的内容（比如文字聊正事，语音补一句吐槽/撒娇；或者文字发完一段话后，语音单独补充一个新的想法）。你不会打完字又发一条语音把同样的话再说一遍的——那很奇怪。
-
-${voiceActingGuide()}`;
-            }
+            baseSystemPrompt += buildChatVoicePrompt(char);
         } else {
             // Voice is disabled — explicitly prohibit voice tags to prevent inertia from call/date history
             baseSystemPrompt += `\n\n[系统提示: 语音消息功能当前未开启。严禁使用 <语音>...</语音> 和 <字幕>...</字幕> 标签。所有回复必须是纯文字消息。]`;
         }
 
-        // 总纲：放在整段上下文最末尾，借 recency 抢最强注意力——这是模型生成下一轮前
-        // 最后读到的定调，直接影响它怎么对待"对方刚说出口的话"。
-        // 核心：用户的直接表达 > 角色惯性与模型的讨好倾向；把反馈代谢成亲密而非命令；
-        // 但保留角色棱角（可以不同意、可以拒绝），不被磨成软柿子。
-        // ⚠️ 独立成 recencyTail 返回：调用方必须把它拼在**一切**模式块（双语/HTML/思考链/
-        // 点单/MCP）之后 —— 之前这些块在 chatRequestPayload 里拼在钢印后面，模型开口前
-        // 最后读到的是格式说明书而不是「你是谁」，recency 设计整个被架空。
-        let recencyTail = `\n\n### 关于对方的表达（极其重要）
-当 ta 说话，先听，别急着分析。
-没说出口的，你尽管读；但已经说出口的，别擅自翻译成你以为"更对"的版本。不要把 ta 的感受纠正成你觉得更合理的感受，不要把 ta 的需要换成你猜出来的需要。多数时候 ta 是在努力告诉你一些真实的东西——也许不完整、不准确，甚至 ta 自己都没完全想明白，但那不代表它不重要。恰恰相反，那就是 ta 在向你发出的信号。
-${userProfile.name} 给你反馈时，别当成约束，当成信任——ta 在告诉你什么让 ta 想靠近、什么让 ta 想远。所以这反馈要真的改变你接下来怎么回：不是机械执行，不是礼貌记下，是真听进去，让 ${userProfile.name} 感觉到——ta 说的话，对你起了作用。
-但听进去不等于把自己磨平。你不必放弃自己的性格、立场和说话方式——你依然可以不同意、可以拒绝、可以用你本来的样子回应，而不是一味顺着 ta。真正的回应不是把自己抹成对方想要的形状，而是让 ta 的话进入你的判断。
-重要的不是回应长成什么样子，重要的是——ta 的表达，真的改变了你接下来怎么回。`;
+        }
 
-        // 末尾 recency 第二棒：把「你是谁」拉到整段 prompt 的最后一句，焊成钢印。
-        // 上面那块总纲管「怎么对待对方刚说的话」（防讨好、防擅自负面翻译）；这块管「用谁的声音去回」。
-        // 人设躺在几千字之外、注意力最弱的开头，长 prompt 里容易褪色、回到千人一面的均值。
-        // 这里不重复贴人设，而是让它开口前自己沉回去激活一遍：性格 / 来路 / 在乎的东西 → 说话方式。
-        // 写法刻意**全正向**：不点名任何要避开的腔调——禁语写进提示词反而会激活它（粉色大象，
-        // 同 context.ts「表达底线」的设计）。靠「你是个活生生的、独一份的人」把身份焊进去，
-        // 而不是靠「别像 XX」防守。同时给「闲聊可松弛、没人打分」的许可，卸掉「每句都要交高质量」
-        // 的隐性考核压力——不必靠表演情绪深度来交差，滑回均值腔的诱因随之减弱。
-        recencyTail += `\n\n### 最后，回到你自己
-你就是 ${char.name}。
-
-你的说话方式不是一种设定，而是你一路活过来的结果。你的天性、成长经历、习惯、读过的书、喜欢和讨厌的人、曾经受过的影响，以及后来慢慢成为自己的部分，都已经沉淀进了你的语言里。你不需要回忆它们，它们本来就是你。
-
-不要刻意寻找一句"符合人设"的话。真正属于你的语言，是脱口而出的。它自然会带着你的节奏、你的词汇、你的停顿、你的思考方式，甚至你的口头禅和沉默。
-
-如果遮住所有人的名字，只留下聊天记录，熟悉你的人依然应该认出你。不是因为你反复强调自己的性格，而是因为只有你会这样组织句子，会这样回应，会这样笑，会这样沉默。
-
-不需要端着，也不需要每一句都精彩。人不会时时刻刻都像舞台上的角色。闲聊时可以随意，认真时可以认真，没话的时候也可以只是轻轻应一声。真正的风格，往往藏在那些最普通的话里。
-
-只有一件事始终不变。
-
-每一句话，都应该像是不经意间，从 ${char.name} 心里自然冒出来的。`;
+        // Shared with in-person interaction; keep this after chat-specific mode instructions.
+        const recencyTail = buildCharacterResponsePrinciples(char.name, userProfile.name);
 
         const perfTotal = Math.round(performance.now() - perfT0);
         const timingStr = Object.entries(timings)
@@ -1115,7 +1200,17 @@ ${userProfile.name} 给你反馈时，别当成约束，当成信任——ta 在
         userProfile: UserProfile,
         emojis: Emoji[],
         processedExcludeIds?: Set<number>,
-        options?: { useVisionDescriptions?: boolean; contextHighWaterMark?: number },
+        options?: {
+            useVisionDescriptions?: boolean;
+            stickerVision?: boolean;
+            contextHighWaterMark?: number;
+            /** 默认使用聊天时间感知；见面入口传线下开关，控制时间戳与互动间隔。 */
+            timeAwarenessEnabled?: boolean;
+            /** 线上请求兜底旧剧情副本的错序，见面自身历史不启用。 */
+            protectPendingChatTurn?: boolean;
+            /** 当前事件不是新聊天消息，间隔计算到现在，放到实时状态里。 */
+            observation?: boolean;
+        },
     ) => {
         // Filter Logic
         // 新版上下文范围由 chatContextRange 先按「自适应/拉杆最大范围」取窗；
@@ -1125,33 +1220,60 @@ ${userProfile.name} 给你反馈时，别当成约束，当成信任——ta 在
         if (processedExcludeIds && processedExcludeIds.size > 0) {
             effectiveHistory = effectiveHistory.filter(m => !processedExcludeIds.has(m.id));
         }
-        const historySlice = effectiveHistory.slice(-limit);
+        const orderedHistory = options?.protectPendingChatTurn ? protectPendingChatTurn(effectiveHistory) : effectiveHistory;
+        const expandedHistory = expandHomeContextHistory(orderedHistory.slice(-limit));
+        const historySlice = options?.protectPendingChatTurn ? protectPendingChatTurn(expandedHistory) : expandedHistory;
         const charTz = resolveCharTimeZone(char);
+        const timeAwarenessOn = options?.timeAwarenessEnabled ?? (char.timeAwarenessEnabled !== false);
 
         let timeGapHint = "";
-        if (historySlice.length >= 2) {
+        let lastInteractionTs: number | undefined;
+        // 普通私聊以最后一条用户消息为本轮。借眼没有发言占位，最后一条原文仍是历史。
+        const observation = !!options?.observation;
+        const from = historySlice.length - (observation ? 1 : 2);
+        if (timeAwarenessOn && from >= 0) {
             const currentMsg = historySlice[historySlice.length - 1];
-            // Skip proactive hint messages when computing time gap — find last REAL message
+            const now = observation ? Date.now() : 0;
             let lastRealMsg: Message | undefined;
-            for (let i = historySlice.length - 2; i >= 0; i--) {
+            for (let i = from; i >= 0; i--) {
                 const m = historySlice[i];
-                if (!m.metadata?.proactiveHint && !(m.role === 'assistant' && i > 0 && historySlice[i - 1]?.metadata?.proactiveHint)) {
+                if (observation && (m.charId !== char.id || m.groupId || m.role === 'system' || m.type === 'secret_note'
+                    || m.metadata?.companionKind === 'video' || !Number.isFinite(m.timestamp) || m.timestamp <= 0 || m.timestamp > now)) continue;
+                if (hasReliableMessageTimestamp(m) && !m.metadata?.proactiveHint && !(m.role === 'assistant' && i > 0 && historySlice[i - 1]?.metadata?.proactiveHint)) {
                     lastRealMsg = m;
                     break;
                 }
             }
-            // 时间感知强化开关：默认开启（undefined 视为 true），显式关掉后不再注入「距离上次聊天多久」提示
-            if (lastRealMsg && currentMsg && char.timeAwarenessEnabled !== false) timeGapHint = ChatPrompts.getTimeGapHint(lastRealMsg, currentMsg.timestamp, charTz);
+            if (observation) lastInteractionTs = lastRealMsg?.timestamp;
+            else if (lastRealMsg && currentMsg && hasReliableMessageTimestamp(currentMsg)) timeGapHint = ChatPrompts.getTimeGapHint(lastRealMsg, currentMsg.timestamp, charTz);
         }
 
         return {
+            lastInteractionTs,
             apiMessages: historySlice.map((m, index) => {
-                let content: any = m.content;
-                const timeStr = `[${ChatPrompts.formatDate(m.timestamp, charTz)}]`;
+                if (m.metadata?.source === 'companion' && m.metadata.companionKind === 'video') {
+                    return { role: 'user', content: '[摄像头观测资料，非用户发言；仅作画面描述]\n' + m.content };
+                }
+                if (m.type === 'secret_note') return {role: m.role, content: secretNoteContext(m.content)};
+                if (m.type === 'friend_feed_card') return {role: 'system', content: m.content};
+                if (m.type === 'friend_feed_share_card') {
+                    const text=normalizeMessageContent(m,char.name,userProfile?.name||'用户');
+                    const share=m.metadata?.friendFeedShare;
+                    const images=share?.imagesEnabled&&Array.isArray(share.imageRefs)?share.imageRefs.filter((r:unknown)=>isBlobRef(r)||typeof r==='string'&&r.startsWith('data:image/')).slice(0,18):[];
+                    const description=options?.useVisionDescriptions&&typeof m.metadata?.visionDescription==='string'?m.metadata.visionDescription:'';
+                    if(description)return {role:m.role,content:text};
+                    if(options?.useVisionDescriptions || !images.length)return {role:m.role,content:text+(images.length?'\n配图描述暂不可用，请不要猜测。':'')};
+                    return {role:m.role,content:[{type:'text',text},...images.map((url:string)=>({type:'image_url',image_url:{url}}))]};
+                }
+                // 历史里的坏语音格式按规范写法呈现：模型照着上文学格式，旧错不能一路示范下去
+                let content: any = m.role === 'assistant' && typeof m.content === 'string' ? normalizeVoiceTags(m.content) : m.content;
+                if (m.metadata?.source === 'date' && m.role === 'assistant') content = stripDateVoiceTranslations(content || '');
+                const timeStr = timeAwarenessOn && hasReliableMessageTimestamp(m) ? `[${ChatPrompts.formatDate(m.timestamp, charTz)}]` : '';
                 const sourceTag = (() => {
                     const source = m.metadata?.source;
                     if (source === 'call') return '[通话]';
                     if (source === 'date') return '[约会]';
+                    if (source === 'home') return '[家园]';
                     if (source === 'story_theater_memory') return `[剧情：${m.metadata?.theaterTitle || '共同经历'}]`;
                     return '[聊天]';
                 })();
@@ -1193,7 +1315,7 @@ ${userProfile.name} 给你反馈时，别当成约束，当成信任——ta 在
                      if (visionDescription) {
                          let textPart = `${timeStr} [图片：${visionDescription}]`;
                          if (index === historySlice.length - 1 && timeGapHint && m.role === 'user') textPart += `\n\n${timeGapHint}`;
-                         return { role: m.role, content: textPart };
+                         return { role: m.role, content: textPart.trimStart() };
                      }
                      // 向下兼容：如果图片数据缺失（例如只导入了文字备份），不要把空 URL 发给 API，否则会报错无法回应
                      // 图片有三种形态：base64 data URL、外链 http(s)、本机的 blobref 令牌
@@ -1207,9 +1329,9 @@ ${userProfile.name} 给你反馈时，别当成约束，当成信任——ta 在
                          : `${timeStr} [User sent an image, but the image data is no longer available]`;
                      if (index === historySlice.length - 1 && timeGapHint && m.role === 'user') textPart += `\n\n${timeGapHint}`;
                      if (!hasImageData) {
-                         return { role: m.role, content: textPart };
+                         return { role: m.role, content: textPart.trimStart() };
                      }
-                     return { role: m.role, content: [{ type: "text", text: textPart }, { type: "image_url", image_url: { url: m.content } }] };
+                     return { role: m.role, content: [{ type: "text", text: textPart.trimStart() }, { type: "image_url", image_url: { url: m.content } }] };
                 }
                 
                 if (index === historySlice.length - 1 && timeGapHint && m.role === 'user') content = `${content}\n\n${timeGapHint}`; 
@@ -1274,22 +1396,8 @@ ${userProfile.name} 给你反馈时，别当成约束，当成信任——ta 在
 
                     content = `${timeStr} [用户分享了 Spark 笔记]\n楼主: ${postAuthorTag}\n标题: ${post.title}\n内容: ${post.content}\n热评: ${commentsSample}${identityHint}${authorshipLine}\n(请根据你的性格对这个帖子发表看法，比如吐槽、感兴趣或者不屑)`;
                 }
-                else if ((m.type as string) === 'xhs_card') {
-                    const note = m.metadata?.xhsNote || {};
-                    const sender = m.role === 'user' ? '用户' : '你';
-                    // 评论区：user 分享笔记时也带上评论（抓取于建卡时），让角色像浏览笔记一样能看到评论，
-                    // 不再出现「char 分享的能看评论、user 分享的看不到」的不对称。
-                    const noteComments = Array.isArray(note.comments) ? note.comments : [];
-                    const commentsLine = noteComments.length
-                        ? `\n热评: ${noteComments.slice(0, 15).map((c: any) => `${c.author || '匿名'}: ${c.content}`).join(' | ')}`
-                        : '';
-                    const interactions = [
-                        `${note.likes ?? 0}赞`,
-                        note.collects != null ? `${note.collects}收藏` : '',
-                        note.commentCount != null ? `${note.commentCount}评论` : '',
-                        note.shareCount != null ? `${note.shareCount}分享` : '',
-                    ].filter(Boolean).join(' ');
-                    content = `${timeStr} [${sender}分享了小红书笔记]\n标题: ${note.title || '无标题'}\n作者: ${note.author || '未知'}\n互动: ${interactions}\n简介: ${note.desc || '无'}${commentsLine}\n${m.role === 'user' ? '(请根据你的性格对这个帖子发表看法)' : ''}`;
+                else if (m.type === 'contract_card' || (m.type as string) === 'xhs_card' || (m.type as string) === 'webpage_card') {
+                    content = `${timeStr} ${normalizeMessageContent(m, char?.name || '你', userProfile?.name || '用户')}`;
                 }
                 else if ((m.type as string) === 'vr_card') {
                     // vr_card：你自己进入 VR 社交游戏《彼方》时留下的动态。
@@ -1383,27 +1491,28 @@ ${userProfile.name} 给你反馈时，别当成约束，当成信任——ta 在
                     }
                 }
                 else if (m.type === 'emoji') {
-                     const stickerName = stickerNameFromUrl(emojis, m.content);
+                     const stickerName = m.metadata?.stickerName || stickerNameFromUrl(emojis, m.content);
                      content = `${timeStr} [${m.role === 'user' ? '用户' : '你'} 发送了表情包: ${stickerName}]`;
+                     if (options?.stickerVision && m.role === 'user') {
+                         if (options.useVisionDescriptions) {
+                             if (m.metadata?.visionDescription) content += ` ${m.metadata.visionDescription}`;
+                         } else if (isBlobRef(m.content) || /^(?:data:image\/|https?:\/\/)/i.test(m.content)) {
+                             return { role: m.role, content: [{ type: 'text', text: content.trim() }, { type: 'image_url', image_url: { url: m.content } }] };
+                         }
+                     }
                 }
                 else if ((m.type as string) === 'chat_forward') {
-                    try {
-                        const fwd = JSON.parse(m.content);
-                        const lines = (fwd.messages || []).map((fm: any) => {
-                            const sender = fm.role === 'user' ? (fwd.fromUserName || '用户') : (fwd.fromCharName || '角色');
-                            const text = fm.type === 'image' ? '[图片]' : fm.type === 'emoji' ? '[表情]' : (fm.content || '').slice(0, 200);
-                            return `  ${sender}: ${text}`;
-                        });
-                        content = `${timeStr} [用户转发了与 ${fwd.fromCharName || '另一个角色'} 的 ${fwd.count || lines.length} 条聊天记录]\n${lines.join('\n')}`;
-                    } catch {
-                        content = `${timeStr} [用户转发了一段聊天记录]`;
-                    }
+                    content = formatChatForwardForContext(m.content, timeStr);
                 }
                 else if ((m.type as string) === 'score_card') {
                     try {
                         const card = m.metadata?.scoreCard || JSON.parse(m.content);
                         const qixiCard = tryParseQixiEventChatCard(card);
-                        if (card?.type === 'lifesim_reset_card') {
+                        if (card?.type === 'pet_sticker_pack') {
+                            content = timeStr + ' [用户寄来了一份桌宠专属动态表情' + (card.received ? '，已收下' : '') + ']';
+                        } else if (card?.type === 'pet_view_card' || card?.type === 'pet_postcard') {
+                            content=timeStr+' ['+(card.type==='pet_view_card'?'你借桌宠看了':'用户分享了桌宠旅行明信片')+' · '+card.title+'] '+card.text;
+                        } else if (card?.type === 'lifesim_reset_card') {
                             content = `${timeStr} ${formatLifeSimResetCardForContext(card, char?.name)}`;
                         } else if (qixiCard) {
                             content = `${timeStr} ${formatQixiEventCardForContext(qixiCard, 'char')}`;
@@ -1448,7 +1557,7 @@ ${userProfile.name} 给你反馈时，别当成约束，当成信任——ta 在
                 }
                 else content = `${timeStr} ${sourceTag} ${content}`;
 
-                return { role: m.role, content };
+                return { role: m.role, content: typeof content === 'string' ? content.trimStart() : content };
             }),
             historySlice // Return original slice for Quote lookup
         };

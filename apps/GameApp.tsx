@@ -9,9 +9,15 @@ import { extractContent, extractJson } from '../utils/safeApi';
 import { injectMemoryPalace } from '../utils/memoryPalace/pipeline';
 import { trackEvent } from '../utils/analytics';
 import Modal from '../components/os/Modal';
+import { useConfirmDialog } from '../hooks/useConfirmDialog';
 import { CharacterGroupFilterBar, filterCharactersByGroup, GROUP_FILTER_ALL } from '../components/character/CharacterGroupFilter';
 import { Planet, RocketLaunch, Lightning, LockSimple, DiceFive, Toolbox, FloppyDisk, ArrowsClockwise, DoorOpen } from '@phosphor-icons/react';
 import TokenImg from '../components/os/TokenImg';
+import BackButton from '../components/os/BackButton';
+import Switch from '../components/os/Switch';
+import { swallowLiftClick } from '../components/novel/useSegmentMenuGesture';
+import { displayGameLocation } from '../components/game/gameLocation';
+import { createOutputLimitError, isEmptyCompletionAtOutputLimit, MIN_FIXED_OUTPUT_TOKENS } from '../utils/outputLimit';
 
 // --- Themes Configuration (Enhanced) ---
 const GAME_THEMES: Record<GameTheme, { bg: string, text: string, accent: string, font: string, border: string, cardBg: string, gradient: string, optionNormal: string, optionChaotic: string, optionEvil: string }> = {
@@ -200,6 +206,7 @@ const GameMarkdown: React.FC<{ content: string, theme: any, customStyle?: { font
 
 const GameApp: React.FC = () => {
     const { closeApp, characters, userProfile, apiConfig, addToast, updateCharacter, characterGroups } = useOS();
+    const { requestConfirm, confirmDialog } = useConfirmDialog();
     const [view, setView] = useState<'lobby' | 'create' | 'play'>('lobby');
     const [games, setGames] = useState<GameSession[]>([]);
     const [activeGame, setActiveGame] = useState<GameSession | null>(null);
@@ -240,13 +247,11 @@ const GameApp: React.FC = () => {
 
     // 长按删除存档卡片
     const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-    const longPressFired = useRef(false);
     // 长按日志进入多选
     const logPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     // UI Toggles
     const [showSystemMenu, setShowSystemMenu] = useState(false);
-    const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
     const [isArchiving, setIsArchiving] = useState(false);
     const [showTools, setShowTools] = useState(false); // Default hidden
     const [showParty, setShowParty] = useState(true);  // Default visible
@@ -290,9 +295,9 @@ const GameApp: React.FC = () => {
     };
 
     // --- Helper: Robust API Call ---
-    const fetchGameAPI = async (prompt: string, maxTokens: number = 8000, members: CharacterProfile[] = []) => {
+    const fetchGameAPI = async (prompt: string, maxTokens: number = 8000, members: CharacterProfile[] = [], purpose: string = '跑团回合推进') => {
         const history = [{ role: 'user', content: '请按上述要求继续本轮游戏。' }];
-        const messages = members.length ? ContextBuilder.buildGroupWorldbookRequest({ members, user: userProfile, history, scanMessages: [{ role: 'user', content: prompt }],
+        const messages = members.length ? ContextBuilder.buildGroupWorldbookRequest({ scene: 'apps.trpg', members, user: userProfile, history, scanMessages: [{ role: 'user', content: prompt }],
             render: (slots, turns) => [{ role: 'system', content: slots.before + prompt + slots.after }, ...turns],
         }) : [{ role: 'user', content: prompt }];
         const response = await fetch(`${apiConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
@@ -304,8 +309,14 @@ const GameApp: React.FC = () => {
                 temperature: 0.9, 
                 max_tokens: maxTokens,
                 stream: false
-            })
-        });
+            }),
+            __sullyMeta: {
+                appId: 'game',
+                appName: '跑团桌游',
+                ...(members.length === 1 ? { charId: members[0].id, charName: members[0].name } : {}),
+                purpose,
+            },
+        } as RequestInit);
 
         if (!response.ok) throw new Error(`HTTP Error ${response.status}`);
 
@@ -327,6 +338,8 @@ const GameApp: React.FC = () => {
             }
         }
 
+        if (isEmptyCompletionAtOutputLimit(json)) throw createOutputLimitError({ maxTokens, fixed: true });
+
         if (json.usage?.total_tokens) {
             const usage = {
                 prompt: json.usage.prompt_tokens || undefined,
@@ -346,33 +359,21 @@ const GameApp: React.FC = () => {
 
         // [优化] 多人同场时，把"用户档案 / 共有世界观 / 被多名角色挂载的世界书"提取到顶部
         // 只铺一次，避免每个角色块里重复贴同一份世界书（去重，省 token 也防串台）。
-        const sharedScene = ContextBuilder.buildGroupSharedScene(players.map(p => ({ ...p, mountedWorldbooks: [] })), userProfile);
+        const sharedScene = ContextBuilder.buildGroupSharedScene(players.map(p => ({ ...p, mountedWorldbooks: [] })), userProfile, [], 'apps.trpg');
         if (sharedScene.text) {
             fullContext += `${sharedScene.text}\n`;
         }
 
         for (const p of players) {
             // 1. Base Context (Identity & Worldview)
-            // [优化] 记忆读取：跑团多人同场，不再倾倒每个角色逐日的详细日记（极易让 LLM 把
-            //   A 的记忆安到 B 头上 = 串台）。改为 includeDetailedMemories=false（仅长期核心记忆）
-            //   + 下方按需注入的记忆宫殿向量召回（只取与当前情境相关的片段）。
-            //   同时跳过共享场景里已铺过的用户档案 / 世界书 / 世界观，彻底去重。
+            // false 仅省略传统详细日志，向量召回由核心上下文统一注入。
             await injectMemoryPalace(p);
-            const core = ContextBuilder.buildCoreContext({ ...p, mountedWorldbooks: [] }, userProfile, false, undefined, {
+            const core = (await ContextBuilder.buildCoreContext({ ...p, mountedWorldbooks: [] }, userProfile, false, undefined, {
                 skipUserProfile: true,
                 skipWorldview: sharedScene.worldviewIsShared,
                 skipWorldbookIds: sharedScene.sharedWorldbookIds,
-            });
-            fullContext += `\n<<< 角色档案: ${p.name} (ID: ${p.id}) >>>\n${core}\n`;
-
-            // 记忆宫殿召回（includeDetailedMemories=false 时 buildCoreContext 不会自动带，这里按需补回）
-            // [防串台] 召回文本自带的标题是泛指的"你脑海中浮现…"，多角色同场时"你"会混淆。
-            //   这里用显式归属把它锁死到当前角色名下，并提醒 LLM 严禁挪用给别人。
-            if (p.memoryPalaceEnabled && p.memoryPalaceInjection && p.memoryPalaceInjection.trim()) {
-                fullContext += `\n【注意：以下记忆宫殿召回【仅属于 ${p.name}】，是 TA 一个人的私人记忆，绝不可当成其他角色的经历或挪用给别人】\n`;
-                fullContext += `${p.memoryPalaceInjection}\n`;
-                fullContext += `【${p.name} 的私人记忆结束】\n`;
-            }
+            }, { worldbookScene: 'apps.trpg' }));
+            fullContext += `\n<<< 角色档案: ${p.name} (ID: ${p.id}) >>>\n本档案中的记忆仅属于 ${p.name}，不得挪用为其他角色的经历。\n${core}\n<<< ${p.name} 的角色档案结束 >>>\n`;
 
             // 2. Neural Link: Private Chat Sync
             try {
@@ -450,7 +451,7 @@ ${worldIdea.trim() ? `**玩家的灵感/想法（请务必围绕它发挥）**: 
 ===
 <世界观正文。请写充分、生动，篇幅自由不设上限，包含：时代/地点背景与基调氛围、当前世界的核心矛盾或危机、玩家小队的处境与初始目标钩子、一两个可探索的悬念或势力。留足玩家发挥空间，不要写死结局。>`;
 
-            const data = await fetchGameAPI(prompt, 6000);
+            const data = await fetchGameAPI(prompt, 6000, [], '跑团世界观生成');
             const raw = (extractContent(data) || '').trim();
             if (!raw) throw new Error('AI 返回了空响应');
 
@@ -459,6 +460,7 @@ ${worldIdea.trim() ? `**玩家的灵感/想法（请务必围绕它发挥）**: 
             if (parsed.title && !newTitle.trim()) setNewTitle(parsed.title);
             addToast('世界观已生成，可继续编辑', 'success');
         } catch (e: any) {
+            console.error(e);
             addToast(`生成失败: ${e.message}`, 'error');
         } finally {
             setIsGeneratingWorld(false);
@@ -467,6 +469,7 @@ ${worldIdea.trim() ? `**玩家的灵感/想法（请务必围绕它发挥）**: 
 
     // --- Creation Logic ---
     const handleCreateGame = async () => {
+
         if (!newTitle.trim() || !newWorld.trim() || selectedPlayers.size === 0) {
             addToast('请填写完整信息并选择至少一名角色', 'error');
             return;
@@ -519,7 +522,7 @@ ${playerContext}
   ]
 }`;
 
-            const data = await fetchGameAPI(prompt, 8000, players);
+            const data = await fetchGameAPI(prompt, 8000, players, '跑团开局');
             const rawContent = extractContent(data);
             if (!rawContent) throw new Error('AI 返回了空响应');
 
@@ -570,7 +573,7 @@ ${playerContext}
                 playerCharIds: Array.from(selectedPlayers),
                 logs: initialLogs,
                 status: {
-                    location: res?.startLocation || 'Unknown',
+                    location: res?.startLocation || '',
                     health: 100,
                     sanity: 100,
                     gold: 0,
@@ -602,6 +605,7 @@ ${playerContext}
             setSelectedPlayers(new Set());
 
         } catch (e: any) {
+            console.error(e);
             addToast(`创建失败: ${e.message}`, 'error');
         } finally {
             setIsCreating(false);
@@ -634,6 +638,7 @@ ${playerContext}
 
     // --- Gameplay Logic ---
     const handleAction = async (actionText: string, isReroll: boolean = false) => {
+
         if (!activeGame || !apiConfig.apiKey) return;
 
         let contextLogs = activeGame.logs;
@@ -709,7 +714,7 @@ ${playerContext}
 
             const prompt = `### TRPG 跑团模式: ${activeGame.title}
 **当前剧本**: ${activeGame.worldSetting}
-**当前场景**: ${activeGame.status.location}
+**当前场景**: ${displayGameLocation(activeGame.status.location) || '未定'}
 **队伍资源**:
 - HP: ${activeGame.status.health}%
 - SAN: ${activeGame.status.sanity || 100}%
@@ -781,7 +786,7 @@ ${rollInstruction}
   ]
 }`;
 
-            const data = await fetchGameAPI(prompt, 8000, players);
+            const data = await fetchGameAPI(prompt, 8000, players, '跑团回合推进');
             const rawContent = extractContent(data);
             if (!rawContent) throw new Error('AI 返回了空响应');
 
@@ -850,6 +855,7 @@ ${rollInstruction}
             await runAutoSummaryIfNeeded(finalGame);
 
         } catch (e: any) {
+            console.error(e);
             addToast(`GM 掉线了: ${e.message}`, 'error');
         } finally {
             setIsTyping(false);
@@ -890,7 +896,7 @@ ${logText}
 
 直接输出总结正文：`;
 
-            const data = await fetchGameAPI(prompt, 1500, players);
+            const data = await fetchGameAPI(prompt, MIN_FIXED_OUTPUT_TOKENS, players, '跑团前情总结');
             let summaryText = (extractContent(data) || '').trim();
             if (!summaryText) summaryText = '（这段冒险继续推进了剧情）';
 
@@ -965,6 +971,13 @@ ${logText}
             return;
         }
 
+        if (!await requestConfirm({
+            title: '重新生成上一轮？',
+            message: '上一轮的旁白与角色行动将被删除并重新生成。',
+            confirmText: '重新生成',
+            variant: 'warning',
+        })) return;
+
         // Keep logs up to and including the last user input
         const contextLogs = logs.slice(0, lastUserIndex + 1);
         
@@ -979,7 +992,12 @@ ${logText}
 
     const handleRollbackLog = async (index: number) => {
         if (!activeGame) return;
-        if (!confirm("回退到此条记录？\n(注意：此操作将删除该条记录之后的所有内容，但不会自动重置HP/物品状态，请手动调整)")) return;
+        if (!await requestConfirm({
+            title: '回退到此条记录？',
+            message: '此操作将删除该条记录之后的所有内容，但不会自动重置 HP / 物品状态，请手动调整。',
+            confirmText: '确认回退',
+            variant: 'danger',
+        })) return;
         
         const newLogs = activeGame.logs.slice(0, index + 1);
         const updated = { ...activeGame, logs: newLogs };
@@ -991,7 +1009,12 @@ ${logText}
 
     const handleRestart = async () => {
         if (!activeGame) return;
-        if (!confirm('确定要重置当前游戏吗？所有进度将丢失。')) return;
+        if (!await requestConfirm({
+            title: '重置当前游戏？',
+            message: '当前游戏的全部进度、剧情记录与背包状态都将被清空，无法恢复。',
+            confirmText: '确认重置',
+            variant: 'danger',
+        })) return;
 
         const initialLog: GameLog = {
             id: 'init',
@@ -1006,7 +1029,7 @@ ${logText}
             // 漏清 summaries 会让旧前情提要继续显示在「已归档剧情」并被注入下一轮 GM prompt → 串档。一并清掉 UI 展开状态。
             summaries: [],
             status: {
-                location: 'Start Point',
+                location: '',
                 health: 100,
                 sanity: 100,
                 gold: 0,
@@ -1049,7 +1072,7 @@ Logs:
 ${logText}
 Output: A concise summary in Chinese (e.g. "探索了地牢并击败了史莱姆"). No preamble.`;
 
-            const data = await fetchGameAPI(prompt, 8000, players);
+            const data = await fetchGameAPI(prompt, 8000, players, '跑团结局结算');
             let summary = extractContent(data) || '进行了一场冒险';
             summary = summary.replace(/[。\.]$/, ''); // Remove trailing dot
 
@@ -1155,19 +1178,31 @@ Output: A concise summary in Chinese (e.g. "探索了地牢并击败了史莱姆
         }
     };
 
-    const handleDeleteGame = (e: React.MouseEvent, id: string) => {
-        e.stopPropagation();
-        setDeleteConfirmId(id);
+    const requestDeleteGame = async (id: string) => {
+        if (!await requestConfirm({
+            title: '删除存档？',
+            message: '这个存档的剧情记录和进度会一起删除，无法恢复。',
+            confirmText: '删除',
+            variant: 'danger',
+        })) return;
+        await DB.deleteGame(id);
+        setGames(prev => prev.filter(g => g.id !== id));
+        addToast('存档已删除', 'success');
+        trackEvent('删除跑团存档');
     };
 
-    // 长按卡片删除：按住约 550ms 触发删除确认，并抑制随后的点击进入
-    const startLongPress = (id: string) => {
-        longPressFired.current = false;
+    const handleDeleteGame = (e: React.MouseEvent, id: string) => {
+        e.stopPropagation();
+        void requestDeleteGame(id);
+    };
+
+    // 长按卡片删除：按住约 550ms 触发删除确认；抬手带出的 click 被吞掉，既不进存档也不会点到确认框上
+    const startLongPress = (id: string, pointerId: number) => {
         cancelLongPress();
         longPressTimer.current = setTimeout(() => {
-            longPressFired.current = true;
+            swallowLiftClick(pointerId);
             if (typeof navigator !== 'undefined' && navigator.vibrate) navigator.vibrate(30);
-            setDeleteConfirmId(id);
+            void requestDeleteGame(id);
         }, 550);
     };
     const cancelLongPress = () => {
@@ -1177,19 +1212,9 @@ Output: A concise summary in Chinese (e.g. "探索了地牢并击败了史莱姆
         }
     };
     const handleCardOpen = (g: GameSession) => {
-        if (longPressFired.current) { longPressFired.current = false; return; } // 长按已触发删除，忽略点击
         setActiveGame(g);
         setView('play');
         trackEvent('打开存档继续冒险');
-    };
-
-    const confirmDeleteGame = async () => {
-        if (!deleteConfirmId) return;
-        await DB.deleteGame(deleteConfirmId);
-        setGames(prev => prev.filter(g => g.id !== deleteConfirmId));
-        setDeleteConfirmId(null);
-        addToast('存档已删除', 'success');
-        trackEvent('删除跑团存档');
     };
 
     // --- Renderers ---
@@ -1203,11 +1228,9 @@ Output: A concise summary in Chinese (e.g. "探索了地牢并击败了史莱姆
                 <div className="absolute inset-0 z-0 opacity-20" style={{ backgroundImage: 'url("https://www.transparenttextures.com/patterns/stardust.png")' }}></div>
 
                 {/* Header */}
-                <div className="shrink-0 z-10" style={{ paddingTop: 'var(--safe-top)' }}>
+                <div className="shrink-0 z-10" data-statusbar-tone="light" style={{ paddingTop: 'var(--chrome-top)' }}>
                     <div className="flex items-center justify-between px-6 py-3">
-                        <button onClick={closeApp} className="p-2 -ml-2 hover:bg-white/10 rounded-full text-white/70 transition-colors">
-                            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-6 h-6"><path strokeLinecap="round" strokeLinejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5" /></svg>
-                        </button>
+                        <BackButton onClick={closeApp} className="text-white/70" />
                         <span className="font-black tracking-[0.2em] text-xl text-transparent bg-clip-text bg-gradient-to-r from-purple-400 to-pink-600">TRPG ADVENTURE</span>
                         <button onClick={() => setView('create')} className="w-10 h-10 rounded-full bg-white/10 backdrop-blur-md flex items-center justify-center text-white border border-white/10 shadow-lg active:scale-95 transition-all hover:bg-white/20">
                             <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-6 h-6"><path strokeLinecap="round" strokeLinejoin="round" d="M12 4.5v15m7.5-7.5h-15" /></svg>
@@ -1220,11 +1243,11 @@ Output: A concise summary in Chinese (e.g. "探索了地牢并击败了史莱姆
                     {games.length === 0 && (
                         <div className="flex flex-col items-center justify-center h-64 text-slate-500 gap-4">
                             <div className="w-20 h-20 rounded-full bg-white/5 flex items-center justify-center border border-white/5 animate-pulse"><Planet size={48} className="text-indigo-400" /></div>
-                            <p className="text-xs tracking-widest uppercase">No Active Adventures</p>
+                            <div className="text-center space-y-1.5">
+                                <p className="text-sm font-bold text-white/70 tracking-wider">还没有冒险</p>
+                                <p className="text-xs text-white/40">点右上角的 + 创建一个世界，邀请角色一起跑团</p>
+                            </div>
                         </div>
-                    )}
-                    {games.length > 0 && (
-                        <p className="text-[10px] text-white/30 tracking-widest uppercase text-center -mt-2">长按卡片可删除</p>
                     )}
                     {games.slice(lobbyPage * LOBBY_PAGE_SIZE, lobbyPage * LOBBY_PAGE_SIZE + LOBBY_PAGE_SIZE).map(g => {
                         const themeStyle = GAME_THEMES[g.theme] || GAME_THEMES.fantasy;
@@ -1232,7 +1255,7 @@ Output: A concise summary in Chinese (e.g. "探索了地牢并击败了史莱姆
                             <div
                                 key={g.id}
                                 onClick={() => handleCardOpen(g)}
-                                onPointerDown={() => startLongPress(g.id)}
+                                onPointerDown={(e) => startLongPress(g.id, e.pointerId)}
                                 onPointerUp={cancelLongPress}
                                 onPointerLeave={cancelLongPress}
                                 onPointerCancel={cancelLongPress}
@@ -1306,15 +1329,7 @@ Output: A concise summary in Chinese (e.g. "探索了地牢并击败了史莱姆
                     );
                 })()}
 
-                {/* Delete Save Confirm Modal (lobby) */}
-                <Modal isOpen={!!deleteConfirmId} title="删除存档" onClose={() => setDeleteConfirmId(null)} footer={
-                    <div className="flex gap-3 w-full">
-                        <button onClick={() => setDeleteConfirmId(null)} className="flex-1 py-3 bg-slate-100 text-slate-600 font-bold rounded-2xl">取消</button>
-                        <button onClick={confirmDeleteGame} className="flex-1 py-3 bg-red-500 text-white font-bold rounded-2xl shadow-lg shadow-red-200">删除</button>
-                    </div>
-                }>
-                    <p className="text-sm text-slate-600 text-center py-4">确定要删除这个存档吗？<br/><span className="text-xs text-red-400 mt-1 block">此操作不可恢复。</span></p>
-                </Modal>
+                {confirmDialog}
             </div>
         );
     }
@@ -1336,9 +1351,9 @@ Output: A concise summary in Chinese (e.g. "探索了地牢并击败了史莱姆
                 <div className="absolute inset-0 z-0 opacity-20" style={{ backgroundImage: 'url("https://www.transparenttextures.com/patterns/stardust.png")' }}></div>
 
                 {/* Header */}
-                <div className="shrink-0 z-10" style={{ paddingTop: 'var(--safe-top)' }}>
+                <div className="shrink-0 z-10" data-statusbar-tone="light" style={{ paddingTop: 'var(--chrome-top)' }}>
                     <div className="flex items-center px-5 py-3">
-                        <button onClick={() => setView('lobby')} className="p-2 -ml-2 rounded-full text-white/70 hover:bg-white/10 transition-colors"><svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-6 h-6"><path strokeLinecap="round" strokeLinejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5" /></svg></button>
+                        <BackButton onClick={() => setView('lobby')} className="text-white/70" />
                         <span className="font-black tracking-[0.15em] text-base ml-1 mb-1 text-transparent bg-clip-text bg-gradient-to-r from-purple-300 to-pink-500">创建新世界</span>
                     </div>
                 </div>
@@ -1521,30 +1536,31 @@ Output: A concise summary in Chinese (e.g. "探索了地牢并击败了史莱姆
         <div className={`h-full w-full relative flex flex-col ${theme.bg} ${theme.text} ${theme.font} transition-colors duration-500 overflow-hidden`}>
             
             {/* Header */}
-            <div className={`border-b ${theme.border} shrink-0 bg-opacity-90 backdrop-blur z-20 relative`} style={{ paddingTop: 'var(--safe-top)' }}>
+            <div className={`border-b ${theme.border} shrink-0 bg-opacity-90 backdrop-blur z-20 relative`} data-statusbar-tone={activeGame.theme === 'modern' ? undefined : 'light'} style={{ paddingTop: 'var(--chrome-top)' }}>
                 <div className="flex items-center justify-between px-4 py-3">
                     <div className="flex items-center gap-2">
-                        <button onClick={handleLeave} className={`p-2 -ml-2 rounded hover:bg-white/10 active:scale-95 transition-transform`}>
-                            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-6 h-6"><path strokeLinecap="round" strokeLinejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5" /></svg>
-                        </button>
+                        <BackButton onClick={handleLeave} />
                         <div className="flex flex-col mb-0.5">
                             <span className="font-bold text-sm tracking-wide line-clamp-1 max-w-[150px]">{activeGame.title}</span>
                             <div className="flex items-center gap-2">
-                                <span className="text-[9px] opacity-60 flex items-center gap-1">
-                                    <span className="w-1.5 h-1.5 rounded-full bg-green-500 animate-pulse"></span>
-                                    {activeGame.status.location}
-                                </span>
-                                {lastTokenUsage && <span className="text-[8px] opacity-40 font-mono inline-flex items-center gap-0.5" title={`Prompt: ${lastTokenUsage.prompt || '?'} | Completion: ${lastTokenUsage.completion || '?'} | Total session: ${totalTokensUsed}`}><Lightning size={10} weight="fill" />{lastTokenUsage.prompt || '?'}/{lastTokenUsage.completion || '?'} (∑{totalTokensUsed})</span>}
+                                {displayGameLocation(activeGame.status.location) && (
+                                    <span className="text-[9px] opacity-60 flex items-center gap-1">
+                                        <span className="w-1.5 h-1.5 rounded-full bg-green-500 animate-pulse"></span>
+                                        {displayGameLocation(activeGame.status.location)}
+                                    </span>
+                                )}
+                                {/* token 用量只在这里显示一处：本局累计 */}
+                                {lastTokenUsage && <span className="text-[8px] opacity-40 font-mono inline-flex items-center gap-0.5"><Lightning size={10} weight="fill" />{totalTokensUsed} tok</span>}
                             </div>
                         </div>
                     </div>
 
                     <div className="flex gap-1 mb-1">
                         {/* Toggle Party HUD */}
-                        <button onClick={() => setShowParty(!showParty)} className={`p-2 rounded hover:bg-white/10 active:scale-95 transition-transform ${showParty ? theme.accent : 'opacity-50'}`}>
+                        <button onClick={() => setShowParty(!showParty)} className={`p-2 rounded ${activeGame.theme === 'modern' ? 'hover:bg-black/5' : 'hover:bg-white/10'} active:scale-95 transition-transform ${showParty ? theme.accent : 'opacity-50'}`}>
                             <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-6 h-6"><path strokeLinecap="round" strokeLinejoin="round" d="M18 18.72a9.094 9.094 0 0 0 3.741-.479 3 3 0 0 0-4.682-2.72m.94 3.198.001.031c0 .225-.012.447-.037.666A11.944 11.944 0 0 1 12 21c-2.17 0-4.207-.576-5.963-1.584A6.062 6.062 0 0 1 6 18.719m12 0a5.971 5.971 0 0 0-.941-3.197m0 0A5.995 5.995 0 0 0 12 12.75a5.995 5.995 0 0 0-5.058 2.772m0 0a3 3 0 0 0-4.681 2.72 8.986 8.986 0 0 0 3.74.477m.94-3.197a5.971 5.971 0 0 0-.94 3.197M15 6.75a3 3 0 1 1-6 0 3 3 0 0 1 6 0Zm6 3a2.25 2.25 0 1 1-4.5 0 2.25 2.25 0 0 1 4.5 0Zm-13.5 0a2.25 2.25 0 1 1-4.5 0 2.25 2.25 0 0 1 4.5 0Z" /></svg>
                         </button>
-                        <button onClick={() => { setShowSystemMenu(true); trackEvent('打开跑团系统菜单'); }} className={`p-2 -mr-2 rounded hover:bg-white/10 active:scale-95 transition-transform`}>
+                        <button onClick={() => { setShowSystemMenu(true); trackEvent('打开跑团系统菜单'); }} className={`p-2 -mr-2 rounded ${activeGame.theme === 'modern' ? 'hover:bg-black/5' : 'hover:bg-white/10'} active:scale-95 transition-transform`}>
                             <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-6 h-6"><path strokeLinecap="round" strokeLinejoin="round" d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25h16.5" /></svg>
                         </button>
                     </div>
@@ -1553,52 +1569,45 @@ Output: A concise summary in Chinese (e.g. "探索了地牢并击败了史莱姆
 
             {/* --- NEW: Party HUD (Collapsible) --- */}
             {showParty && (
-                <div className={`flex gap-4 p-3 overflow-x-auto no-scrollbar border-b ${theme.border} bg-black/20 backdrop-blur-sm z-10 shrink-0 animate-slide-down`}>
+                <div className={`flex gap-4 p-3 overflow-x-auto no-scrollbar border-b ${theme.border} ${activeGame.theme === 'modern' ? 'bg-slate-100/90' : 'bg-black/20'} backdrop-blur-sm z-10 shrink-0 animate-slide-down`}>
                     {/* User Avatar */}
                     <div className="relative group shrink-0">
-                        <TokenImg value={userProfile.avatar} className="w-10 h-10 rounded-full border-2 border-white/20 object-cover shadow-sm" />
-                        <div className="absolute -bottom-1 left-1/2 -translate-x-1/2 bg-black/60 text-white text-[8px] px-1.5 rounded-full backdrop-blur-sm whitespace-nowrap">YOU</div>
+                        <TokenImg value={userProfile.avatar} className={`w-10 h-10 rounded-full border-2 ${activeGame.theme === 'modern' ? 'border-slate-300' : 'border-white/20'} object-cover shadow-sm`} />
+                        <div className="absolute -bottom-1 left-1/2 -translate-x-1/2 bg-black/60 text-white text-[8px] px-1.5 rounded-full backdrop-blur-sm whitespace-nowrap">我</div>
                     </div>
                     {/* Teammates */}
                     {activePlayers.map(p => (
                         <div key={p.id} className="relative group shrink-0 cursor-pointer active:scale-95 transition-transform">
-                            <TokenImg value={p.avatar} className="w-10 h-10 rounded-full border-2 border-white/20 object-cover shadow-sm group-hover:border-white/50 transition-colors" />
+                            <TokenImg value={p.avatar} className={`w-10 h-10 rounded-full border-2 ${activeGame.theme === 'modern' ? 'border-slate-300 group-hover:border-slate-400' : 'border-white/20 group-hover:border-white/50'} object-cover shadow-sm transition-colors`} />
                             <div className="absolute inset-0 rounded-full ring-2 ring-transparent group-hover:ring-green-400/50 transition-all"></div>
                             {/* Simple Status Indicator (Green Dot) */}
-                            <div className="absolute bottom-0 right-0 w-2.5 h-2.5 bg-green-500 rounded-full border-2 border-black/50 shadow-sm animate-pulse"></div>
+                            <div className={`absolute bottom-0 right-0 w-2.5 h-2.5 bg-green-500 rounded-full border-2 ${activeGame.theme === 'modern' ? 'border-white' : 'border-black/50'} shadow-sm animate-pulse`}></div>
                         </div>
                     ))}
                 </div>
             )}
 
             {/* Stats HUD */}
-            <div className={`px-4 py-2 border-b ${theme.border} bg-black/10 backdrop-blur-sm z-10 shrink-0`}>
+            <div className={`px-4 py-2 border-b ${theme.border} ${activeGame.theme === 'modern' ? 'bg-white/80' : 'bg-black/10'} backdrop-blur-sm z-10 shrink-0`}>
                 <div className="grid grid-cols-3 gap-2">
-                    <div className="flex flex-col items-center bg-red-500/20 rounded p-1 border border-red-500/30">
-                        <span className="text-[8px] text-red-300 font-bold uppercase">HP (生命)</span>
-                        <span className="text-xs font-mono font-bold text-red-100">{activeGame.status.health || 100}</span>
+                    <div className={`flex flex-col items-center rounded p-1 border ${activeGame.theme === 'modern' ? 'bg-red-50 border-red-200' : 'bg-red-500/20 border-red-500/30'}`}>
+                        <span className={`text-[8px] font-bold uppercase ${activeGame.theme === 'modern' ? 'text-red-500' : 'text-red-300'}`}>HP (生命)</span>
+                        <span className={`text-xs font-mono font-bold ${activeGame.theme === 'modern' ? 'text-red-700' : 'text-red-100'}`}>{activeGame.status.health || 100}</span>
                     </div>
                     <div
                         onClick={toggleSanityLock}
-                        className={`flex flex-col items-center bg-blue-500/20 rounded p-1 border cursor-pointer active:scale-95 transition-all ${sanityLocked ? 'border-blue-400 ring-1 ring-blue-400/50' : 'border-blue-500/30'}`}
+                        className={`flex flex-col items-center rounded p-1 border cursor-pointer active:scale-95 transition-all ${activeGame.theme === 'modern' ? `bg-blue-50 ${sanityLocked ? 'border-blue-500 ring-1 ring-blue-400/50' : 'border-blue-200'}` : `bg-blue-500/20 ${sanityLocked ? 'border-blue-400 ring-1 ring-blue-400/50' : 'border-blue-500/30'}`}`}
                     >
-                        <span className="text-[8px] text-blue-300 font-bold uppercase flex items-center gap-1">
-                            SAN (理智) {sanityLocked && <LockSimple size={10} weight="fill" className="text-blue-400 inline" />}
+                        <span className={`text-[8px] font-bold uppercase flex items-center gap-1 ${activeGame.theme === 'modern' ? 'text-blue-500' : 'text-blue-300'}`}>
+                            SAN (理智) {sanityLocked && <LockSimple size={10} weight="fill" className={`${activeGame.theme === 'modern' ? 'text-blue-500' : 'text-blue-400'} inline`} />}
                         </span>
-                        <span className="text-xs font-mono font-bold text-blue-100">{activeGame.status.sanity || 100}</span>
+                        <span className={`text-xs font-mono font-bold ${activeGame.theme === 'modern' ? 'text-blue-700' : 'text-blue-100'}`}>{activeGame.status.sanity || 100}</span>
                     </div>
-                    <div className="flex flex-col items-center bg-yellow-500/20 rounded p-1 border border-yellow-500/30">
-                        <span className="text-[8px] text-yellow-300 font-bold uppercase">GOLD (金币)</span>
-                        <span className="text-xs font-mono font-bold text-yellow-100">{activeGame.status.gold || 0}</span>
+                    <div className={`flex flex-col items-center rounded p-1 border ${activeGame.theme === 'modern' ? 'bg-amber-50 border-amber-200' : 'bg-yellow-500/20 border-yellow-500/30'}`}>
+                        <span className={`text-[8px] font-bold uppercase ${activeGame.theme === 'modern' ? 'text-amber-600' : 'text-yellow-300'}`}>GOLD (金币)</span>
+                        <span className={`text-xs font-mono font-bold ${activeGame.theme === 'modern' ? 'text-amber-800' : 'text-yellow-100'}`}>{activeGame.status.gold || 0}</span>
                     </div>
                 </div>
-                {/* Token Statistics */}
-                {lastTokenUsage && (
-                    <div className="mt-1.5 flex items-center justify-between bg-white/5 rounded px-2 py-1 border border-white/10">
-                        <span className="text-[8px] text-white/40 font-mono inline-flex items-center gap-0.5"><Lightning size={10} weight="fill" /> 上下文: {lastTokenUsage.prompt ?? '?'} | 回复: {lastTokenUsage.completion ?? '?'} | 本次: {lastTokenUsage.total}</span>
-                        <span className="text-[8px] text-white/40 font-mono">∑ {totalTokensUsed}</span>
-                    </div>
-                )}
             </div>
 
             {/* Stage / Log Area */}
@@ -1700,7 +1709,7 @@ Output: A concise summary in Chinese (e.g. "探索了地牢并击败了史莱姆
                                     <div className="absolute -top-3 left-4 bg-inherit px-2 text-[10px] font-bold uppercase tracking-widest opacity-80 border border-inherit rounded">Game Master</div>
                                     <GameMarkdown content={log.content} theme={theme} customStyle={uiSettings} />
                                 </div>
-                                <button onClick={() => handleRollbackLog(i)} className="absolute top-2 right-2 text-[9px] bg-red-900/50 text-red-200 px-2 py-0.5 rounded opacity-0 group-hover:opacity-100 transition-opacity hover:bg-red-800">Rollback</button>
+                                <button onClick={() => handleRollbackLog(i)} className={`absolute top-2 right-2 text-[9px] px-2 py-0.5 rounded opacity-0 group-hover:opacity-100 transition-opacity ${activeGame.theme === 'modern' ? 'bg-red-100 text-red-700 hover:bg-red-200' : 'bg-red-900/50 text-red-200 hover:bg-red-800'}`}>Rollback</button>
                             </div>
                         );
                     } else if (isCharacter && charInfo) {
@@ -1723,7 +1732,7 @@ Output: A concise summary in Chinese (e.g. "探索了地牢并击败了史莱姆
                                 <div className="flex items-center gap-2 mb-1">
                                     <span className={`text-[10px] font-bold opacity-60`}>{log.speakerName}</span>
                                     {log.diceRoll && (
-                                        <span className="text-[10px] bg-white/20 px-1.5 rounded text-yellow-500 font-mono">
+                                        <span className={`text-[10px] px-1.5 rounded font-mono ${activeGame.theme === 'modern' ? 'bg-amber-100 text-amber-700' : 'bg-white/20 text-yellow-500'}`}>
                                             <DiceFive size={12} weight="fill" className="inline" /> {log.diceRoll.result}
                                         </span>
                                     )}
@@ -1746,10 +1755,10 @@ Output: A concise summary in Chinese (e.g. "探索了地牢并击败了史莱姆
                             onPointerCancel={cancelLogPress}
                             onClick={() => { if (selectMode) toggleSelectLog(log.id); }}
                             onContextMenu={(e) => { if (selectMode) e.preventDefault(); }}
-                            className={`relative ${selectMode ? `cursor-pointer rounded-xl px-1 transition-all ${selected ? 'ring-2 ring-purple-400 bg-purple-500/10' : 'hover:bg-white/[0.03]'}` : ''}`}
+                            className={`relative ${selectMode ? `cursor-pointer rounded-xl px-1 transition-all ${selected ? 'ring-2 ring-purple-400 bg-purple-500/10' : activeGame.theme === 'modern' ? 'hover:bg-slate-900/[0.04]' : 'hover:bg-white/[0.03]'}` : ''}`}
                         >
                             {selectMode && (
-                                <div className={`absolute left-0 top-1/2 -translate-y-1/2 z-30 w-5 h-5 rounded-full border-2 flex items-center justify-center ${selected ? 'bg-purple-500 border-purple-400' : 'border-white/40 bg-black/40'}`}>
+                                <div className={`absolute left-0 top-1/2 -translate-y-1/2 z-30 w-5 h-5 rounded-full border-2 flex items-center justify-center ${selected ? 'bg-purple-500 border-purple-400' : activeGame.theme === 'modern' ? 'border-slate-400 bg-white/90' : 'border-white/40 bg-black/40'}`}>
                                     {selected && <svg viewBox="0 0 20 20" fill="currentColor" className="w-3 h-3 text-white"><path fillRule="evenodd" d="M16.7 5.3a1 1 0 0 1 0 1.4l-7.5 7.5a1 1 0 0 1-1.4 0l-3.5-3.5a1 1 0 1 1 1.4-1.4l2.8 2.79 6.8-6.79a1 1 0 0 1 1.4 0Z" clipRule="evenodd"/></svg>}
                                 </div>
                             )}
@@ -1766,9 +1775,9 @@ Output: A concise summary in Chinese (e.g. "探索了地牢并击败了史莱姆
 
             {/* 多选转发操作栏 */}
             {selectMode && (
-                <div className={`p-4 pb-[calc(1rem+var(--safe-bottom,0px))] border-t ${theme.border} bg-black/50 backdrop-blur shrink-0 z-20 flex items-center gap-3 animate-slide-down`}>
-                    <button onClick={exitSelectMode} className="px-4 h-11 rounded-xl border border-white/15 text-sm font-bold text-white/70 active:scale-95 transition-transform">取消</button>
-                    <span className="text-xs text-white/50 flex-1 text-center">已选 {selectedLogIds.size} 条 · 长按可多选剧情</span>
+                <div className={`p-4 pb-[calc(1rem+var(--safe-bottom,0px))] border-t ${theme.border} ${activeGame.theme === 'modern' ? 'bg-white/95' : 'bg-black/50'} backdrop-blur shrink-0 z-20 flex items-center gap-3 animate-slide-down`}>
+                    <button onClick={exitSelectMode} className={`px-4 h-11 rounded-xl border text-sm font-bold active:scale-95 transition-transform ${activeGame.theme === 'modern' ? 'border-slate-300 text-slate-600' : 'border-white/15 text-white/70'}`}>取消</button>
+                    <span className={`text-xs flex-1 text-center ${activeGame.theme === 'modern' ? 'text-slate-500' : 'text-white/50'}`}>已选 {selectedLogIds.size} 条 · 长按可多选剧情</span>
                     <button
                         onClick={handleForwardToChat}
                         disabled={selectedLogIds.size === 0 || isForwarding}
@@ -1813,7 +1822,7 @@ Output: A concise summary in Chinese (e.g. "探索了地牢并击败了史莱姆
                             {!activeGame.diceDisabled && lastRoll !== null && <span className="font-mono font-bold no-underline">上次 {lastRoll}</span>}
                         </span>
                         {['调查', '攻击', '交涉', '潜行', '逃跑'].map(action => (
-                            <button key={action} disabled={isTyping} onClick={() => handleAction(action)} className={`flex-1 px-3 py-2 rounded border ${theme.border} hover:bg-white/10 text-xs font-bold transition-colors active:scale-95 disabled:opacity-40`}>{action}</button>
+                            <button key={action} disabled={isTyping} onClick={() => handleAction(action)} className={`flex-1 px-3 py-2 rounded border ${theme.border} ${activeGame.theme === 'modern' ? 'hover:bg-slate-100' : 'hover:bg-white/10'} text-xs font-bold transition-colors active:scale-95 disabled:opacity-40`}>{action}</button>
                         ))}
                     </div>
                 )}
@@ -1822,7 +1831,7 @@ Output: A concise summary in Chinese (e.g. "探索了地牢并击败了史莱姆
                     {/* Toggle Tools Button */}
                     <button 
                         onClick={() => setShowTools(!showTools)}
-                        className={`p-3 h-12 rounded-xl border ${theme.border} hover:bg-white/10 active:scale-95 transition-transform flex items-center justify-center ${showTools ? 'bg-white/20' : ''}`}
+                        className={`p-3 h-12 rounded-xl border ${theme.border} ${activeGame.theme === 'modern' ? 'hover:bg-slate-100' : 'hover:bg-white/10'} active:scale-95 transition-transform flex items-center justify-center ${showTools ? (activeGame.theme === 'modern' ? 'bg-slate-200/80' : 'bg-white/20') : ''}`}
                     >
                         <Toolbox size={22} />
                     </button>
@@ -1831,7 +1840,7 @@ Output: A concise summary in Chinese (e.g. "探索了地牢并击败了史莱姆
                     {!isTyping && activeGame.logs.length > 0 && (
                         <button 
                             onClick={handleReroll}
-                            className={`p-3 h-12 rounded-xl border ${theme.border} hover:bg-white/10 active:scale-95 transition-transform flex items-center justify-center`}
+                            className={`p-3 h-12 rounded-xl border ${theme.border} ${activeGame.theme === 'modern' ? 'hover:bg-slate-100' : 'hover:bg-white/10'} active:scale-95 transition-transform flex items-center justify-center`}
                             title="重新生成上一轮"
                         >
                             <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-5 h-5 opacity-70"><path strokeLinecap="round" strokeLinejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182m0-4.991v4.99" /></svg>
@@ -1843,9 +1852,9 @@ Output: A concise summary in Chinese (e.g. "探索了地牢并击败了史莱姆
                         onChange={e => setUserInput(e.target.value)} 
                         // Removed onKeyDown Enter submission
                         placeholder="你打算做什么..." 
-                        className={`flex-1 bg-black/20 border ${theme.border} rounded-xl px-3 py-3 outline-none text-sm placeholder-opacity-30 placeholder-current resize-none h-12 leading-tight focus:bg-black/40 transition-colors`}
+                        className={`flex-1 border ${theme.border} rounded-xl px-3 py-3 outline-none text-sm resize-none h-12 leading-tight transition-colors ${activeGame.theme === 'modern' ? 'bg-white text-slate-800 placeholder:text-slate-400 focus:bg-white focus:ring-2 focus:ring-blue-200' : 'bg-black/20 placeholder-opacity-30 placeholder-current focus:bg-black/40'}`}
                     />
-                    <button onClick={() => handleAction(userInput)} className={`${theme.accent} font-bold text-sm px-4 h-12 bg-white/10 rounded-xl hover:bg-white/20 active:scale-95 transition-all flex items-center justify-center`}>
+                    <button onClick={() => handleAction(userInput)} className={`${theme.accent} font-bold text-sm px-4 h-12 rounded-xl active:scale-95 transition-all flex items-center justify-center ${activeGame.theme === 'modern' ? 'bg-blue-50 hover:bg-blue-100' : 'bg-white/10 hover:bg-white/20'}`}>
                         <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-5 h-5"><path strokeLinecap="round" strokeLinejoin="round" d="M6 12 3.269 3.125A59.769 59.769 0 0 1 21.485 12 59.768 59.768 0 0 1 3.27 20.875L5.999 12Zm0 0h7.5" /></svg>
                     </button>
                 </div>
@@ -1853,81 +1862,68 @@ Output: A concise summary in Chinese (e.g. "探索了地牢并击败了史莱姆
 
             {/* System Menu Modal */}
             <Modal isOpen={showSystemMenu} title="系统菜单" onClose={() => setShowSystemMenu(false)}>
-                <div className="space-y-4">
+                {/* 菜单项多，按钮压成紧凑高度，让整块在常见屏高下一屏放得下，不必滚到底才看见最后一项 */}
+                <div className="space-y-3">
                     {/* UI Settings */}
-                    <div className="bg-slate-100 p-3 rounded-xl">
-                        <label className="text-xs text-slate-500 font-bold mb-3 block border-b border-slate-200 pb-1">阅读设置 (Display)</label>
-                        <div className="space-y-3">
-                            <div className="flex items-center gap-3">
-                                <span className="text-xs text-slate-400 w-8">字号</span>
-                                <input 
-                                    type="range" 
-                                    min="12" 
-                                    max="24" 
-                                    step="1"
-                                    value={uiSettings.fontSize} 
-                                    onChange={e => setUiSettings({...uiSettings, fontSize: parseInt(e.target.value)})} 
-                                    className="flex-1 h-1.5 bg-slate-300 rounded-lg appearance-none cursor-pointer accent-orange-500" 
-                                />
-                                <span className="text-xs font-mono text-slate-600 w-6 text-right">{uiSettings.fontSize}</span>
-                            </div>
-                            <div className="flex items-center gap-3">
-                                <span className="text-xs text-slate-400 w-8">颜色</span>
-                                <input 
-                                    type="color" 
-                                    value={uiSettings.color || '#e5e5e5'} 
-                                    onChange={e => setUiSettings({...uiSettings, color: e.target.value})} 
-                                    className="w-full h-8 rounded cursor-pointer bg-white border border-slate-200 p-0.5" 
-                                />
-                            </div>
-                            <button onClick={() => { setUiSettings({ fontSize: 14, color: '' }); trackEvent('恢复默认阅读外观'); }} className="w-full py-1.5 bg-white border border-slate-200 text-slate-500 text-xs rounded-lg active:scale-95 transition-transform">恢复默认</button>
+                    <div className="bg-slate-100 p-3 rounded-xl space-y-3">
+                        <div className="text-xs text-slate-500 font-bold">阅读设置</div>
+                        <div className="flex items-center gap-3">
+                            <span className="text-xs text-slate-400 w-8">字号</span>
+                            <input 
+                                type="range" 
+                                min="12" 
+                                max="24" 
+                                step="1"
+                                value={uiSettings.fontSize} 
+                                onChange={e => setUiSettings({...uiSettings, fontSize: parseInt(e.target.value)})} 
+                                className="flex-1 h-1.5 bg-slate-300 rounded-lg appearance-none cursor-pointer accent-orange-500" 
+                            />
+                            <span className="text-xs font-mono text-slate-600 w-6 text-right">{uiSettings.fontSize}</span>
+                        </div>
+                        <div className="flex items-center gap-3">
+                            <span className="text-xs text-slate-400 w-8">颜色</span>
+                            {/* 全站没有自定义取色器，这里沿用原生的；只露出一块色块，并钉住浅色 color-scheme，弹出的系统面板跟白底菜单一致 */}
+                            <input 
+                                type="color" 
+                                value={uiSettings.color || '#e5e5e5'} 
+                                onChange={e => setUiSettings({...uiSettings, color: e.target.value})} 
+                                aria-label="文字颜色"
+                                className="w-9 h-7 shrink-0 rounded-lg cursor-pointer bg-white border border-slate-200 p-0.5 [color-scheme:light] [&::-webkit-color-swatch-wrapper]:p-0 [&::-webkit-color-swatch]:border-none [&::-webkit-color-swatch]:rounded-md [&::-moz-color-swatch]:border-none [&::-moz-color-swatch]:rounded-md" 
+                            />
+                            <span className="flex-1 text-xs font-mono text-slate-500">{uiSettings.color ? uiSettings.color.toUpperCase() : '跟随主题'}</span>
+                            <button onClick={() => { setUiSettings({ fontSize: 14, color: '' }); trackEvent('恢复默认阅读外观'); }} className="px-3 py-1 bg-white border border-slate-200 text-slate-500 text-xs rounded-lg active:scale-95 transition-transform shrink-0">恢复默认</button>
                         </div>
                     </div>
 
                     {/* 玩法设置 */}
                     <div className="bg-slate-100 p-3 rounded-xl">
-                        <label className="text-xs text-slate-500 font-bold mb-3 block border-b border-slate-200 pb-1">玩法设置 (Gameplay)</label>
-                        <div className="flex items-center justify-between">
+                        <div className="text-xs text-slate-500 font-bold mb-2">玩法设置</div>
+                        <div className="flex items-center justify-between gap-3">
                             <div className="flex flex-col">
                                 <span className="text-sm text-slate-700 font-medium flex items-center gap-1.5"><DiceFive size={16} weight="fill" /> 骰子判定 (D20)</span>
-                                <span className="text-[10px] text-slate-400 mt-0.5">关闭后，每次行动不再自动骰点</span>
+                                <span className="text-[10px] text-slate-400 mt-0.5">{activeGame.diceDisabled ? '已关闭：行动默认直接成功' : '开启：每次行动自动骰点定成败'}</span>
                             </div>
-                            <button
-                                onClick={toggleDice}
-                                role="switch"
-                                aria-checked={!activeGame.diceDisabled}
-                                className={`relative w-12 h-6 rounded-full transition-colors shrink-0 ${activeGame.diceDisabled ? 'bg-slate-300' : 'bg-emerald-500'}`}
-                            >
-                                <span className={`absolute top-0.5 left-0.5 w-5 h-5 bg-white rounded-full shadow transition-transform ${activeGame.diceDisabled ? '' : 'translate-x-6'}`}></span>
-                            </button>
+                            <Switch checked={!activeGame.diceDisabled} onChange={toggleDice} aria-label="骰子判定" />
                         </div>
                     </div>
 
-                    <button onClick={handleArchiveAndQuit} className="w-full py-3 bg-emerald-500 text-white font-bold rounded-2xl shadow-lg flex items-center justify-center gap-2">
-                        <FloppyDisk size={18} /> 归档记忆并退出
+                    <button onClick={handleArchiveAndQuit} className="w-full py-2.5 bg-emerald-500 text-white text-sm font-bold rounded-xl flex items-center justify-center gap-2 active:scale-95 transition-transform">
+                        <FloppyDisk size={16} /> 归档记忆并退出
                     </button>
-                    <button onClick={handleRestart} className="w-full py-3 bg-orange-500 text-white font-bold rounded-2xl shadow-lg flex items-center justify-center gap-2">
-                        <ArrowsClockwise size={18} /> 重置当前游戏
-                    </button>
-                    <button onClick={handleLeave} className="w-full py-3 bg-slate-100 text-slate-600 font-bold rounded-2xl flex items-center justify-center gap-2">
-                        <DoorOpen size={18} /> 暂时离开 (不归档)
-                    </button>
+                    <div className="flex gap-2">
+                        <button onClick={handleLeave} className="flex-1 py-2.5 bg-slate-100 text-slate-600 text-sm font-bold rounded-xl flex items-center justify-center gap-1.5 active:scale-95 transition-transform">
+                            <DoorOpen size={16} /> 暂时离开
+                        </button>
+                        <button onClick={handleRestart} className="flex-1 py-2.5 bg-red-50 text-red-500 text-sm font-bold rounded-xl flex items-center justify-center gap-1.5 active:scale-95 transition-transform">
+                            <ArrowsClockwise size={16} /> 重置游戏
+                        </button>
+                    </div>
                 </div>
-            </Modal>
-
-            {/* Delete Save Confirm Modal */}
-            <Modal isOpen={!!deleteConfirmId} title="删除存档" onClose={() => setDeleteConfirmId(null)} footer={
-                <div className="flex gap-3 w-full">
-                    <button onClick={() => setDeleteConfirmId(null)} className="flex-1 py-3 bg-slate-100 text-slate-600 font-bold rounded-2xl">取消</button>
-                    <button onClick={confirmDeleteGame} className="flex-1 py-3 bg-red-500 text-white font-bold rounded-2xl shadow-lg shadow-red-200">删除</button>
-                </div>
-            }>
-                <p className="text-sm text-slate-600 text-center py-4">确定要删除这个存档吗？<br/><span className="text-xs text-red-400 mt-1 block">此操作不可恢复。</span></p>
             </Modal>
 
             {/* Archive Overlay */}
             {isArchiving && (
-                <div className="absolute inset-0 bg-black/80 z-50 flex items-center justify-center text-white flex-col gap-4 animate-fade-in">
+                <div className="absolute inset-0 bg-black/80 z-50 flex items-center justify-center text-white flex-col gap-4 animate-fade-in" data-statusbar-tone="light">
                     <div className="w-8 h-8 border-4 border-orange-500 border-t-transparent rounded-full animate-spin"></div>
                     <span className="text-xs tracking-widest font-mono">正在传递记忆...</span>
                 </div>
@@ -1935,12 +1931,13 @@ Output: A concise summary in Chinese (e.g. "探索了地牢并击败了史莱姆
 
             {/* Auto-Summary Overlay (每 20 条自动总结的全屏反馈) */}
             {isSummarizing && (
-                <div className="absolute inset-0 bg-black/85 z-50 flex items-center justify-center text-white flex-col gap-5 animate-fade-in px-8 text-center">
+                <div className="absolute inset-0 bg-black/85 z-50 flex items-center justify-center text-white flex-col gap-5 animate-fade-in px-8 text-center" data-statusbar-tone="light">
                     <div className="w-10 h-10 border-4 border-purple-400 border-t-transparent rounded-full animate-spin"></div>
                     <span className="text-sm tracking-widest font-bold">正在总结前文内容…</span>
                     <span className="text-[11px] opacity-50 font-mono leading-relaxed">归档剧情 · 提炼起因经过结果 · 记录人物关系变化</span>
                 </div>
             )}
+            {confirmDialog}
         </div>
     );
 };

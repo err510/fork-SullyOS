@@ -1,16 +1,15 @@
 {
   "schemaVersion": 1,
-  "versionCode": 30502,
-  "versionName": "3.5.2",
-  "apkUrl": "https://github.com/qegj567-cloud/SullyOS/releases/download/android-v3.5.2/SullyOS-Android-v3.5.2.apk",
-  "sha256": "4ad90712105232b75000b463cdde7b32b4cd679d46266bfcf95af8b611903edd",
-  "sizeBytes": 46337288,
-  "publishedAt": "2026-09-16T15:11:57Z",
+  "versionCode": 30546,
+  "versionName": "3.5.46",
+  "apkUrl": "https://github.com/qegj567-cloud/SullyOS/releases/download/android-v3.5.46/SullyOS-Android-v3.5.46.apk",
+  "sha256": "b2c6c299c409ff3e3c8af756570c7f0f788217fdffda5b9f85299a67524f0e5c",
+  "sizeBytes": 119847906,
+  "publishedAt": "2026-12-19T19:02:02Z",
   "releaseNotes": [
-    "同步 master 7a26f52c：表情包导出、鱼市、记忆归档与聊天装扮等更新",
-    "支持网页版格式 3 备份及图片二进制恢复，继续兼容格式 2；请先更新 APK 再导入原始备份",
-    "同步主动消息 2.0 最新后端与诊断更新",
-    "应用显示名称对齐为 SullyOS·糯米机",
-    "保留 UnifiedPush / ntfy、Android PDF 导入、Umami、应用内更新与 DirectoryExists 修复；沿用固定签名覆盖升级"
+    "造型室新增「添加素材」。可下载当前素体模板，按部位导入单张图片，也能一次添加整套发型或衣服。整套和单件都可试穿。",
+    "点「分享素材包」可发送单个 JSON 文件。收到文件后，点「导入素材包」即可使用。调整了内置款式和青竹羽织配色。",
+    "修复部分设备上聊天和白框预览里的麦克风图标过大。银晕的麦克风向表情靠近 4px，点击区域不变，单行和多行文字气泡间距统一。",
+    "金丝雀通道的「视频理解」跟随主题配色，API 调用记录较少时列表自动收紧，减少即时对话与后台同步的传输量。"
   ]
 }

@@ -1,20 +1,41 @@
+import { RoleCameraSelect, useRoleCamera } from '../components/call/RoleCameraSelect';
+import { RolePlacementLayer, RolePlacementSettings } from '../components/call/RolePlacement';
+import { normalizePlacement, patchCallPlacement } from '../utils/callRolePlacement';
+import { useCallComposerViewport } from '../components/call/useCallComposerViewport';
+import type { CallRolePlacement } from '../types';
+import { allowedLive2DCallActions, roleCameraReplyFormat, roleChibi } from '../utils/roleCamera';
+import { resolveCharacterUser } from '../utils/userPersona';
+import { resolveDialogueApi } from '../utils/characterApi';
 import { loadCharacterContextMessages } from '../utils/chatContextRange';
 import { canAnalyzeVoiceSource, isVoiceAudioPriming, primeVoiceAudio, voicePlaybackErrorMessage } from '../utils/voicePlayback';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Microphone, SpeakerHigh, SpeakerSlash, PhoneDisconnect, Translate, Gear, Clock, CaretLeft, CaretRight, Phone, VideoCamera, VideoCameraSlash, Cube, FolderOpen, FileZip, Moon, Sun, Check } from '@phosphor-icons/react';
+import { Microphone, Keyboard, SpeakerHigh, SpeakerSlash, PhoneDisconnect, Translate, Gear, Clock, CaretLeft, CaretRight, Phone, VideoCamera, VideoCameraSlash, Cube, FolderOpen, FileZip, Moon, Sun, Check, ArrowsClockwise } from '@phosphor-icons/react';
 import { useOS } from '../context/OSContext';
+import { resolveAuxiliaryApi } from '../utils/apiSlots';
 import { extractContent, safeFetchJson } from '../utils/safeApi';
+import { fitChatImagesToBudget } from '../utils/chatImageBudget';
+import { isOutputLimitError, isTruncatedCompletionAtOutputLimit, outputLimitShortMessage, outputLimitTruncatedNote } from '../utils/outputLimit';
+import { formatUnknownError } from '../utils/errorSelfCheck';
 import { minimaxFetch } from '../utils/minimaxEndpoint';
 import { resolveMiniMaxApiKey } from '../utils/minimaxApiKey';
 import { getCachedTts, saveCachedTts } from '../utils/ttsCache';
-import { buildMiniMaxTtsCacheKey, buildMiniMaxTtsPayload, cleanTextForTts, convertHexAudioToBlob, fetchRemoteAudioBlob, getMiniMaxParamVersion, prepareMiniMaxSpeechText, VALID_EMOTIONS, stripEmotionTags, VOICE_ACTING_GUIDE } from '../utils/minimaxTts';
-import { normalizeVoiceTags } from '../utils/sanitize';
-import { FISH_VOICE_ACTING_GUIDE, stripFishMarkupForDisplay } from '../utils/fishAudioTts';
+import { buildMiniMaxTtsCacheKey, buildMiniMaxTtsPayload, cleanTextForTts, convertHexAudioToBlob, fetchRemoteAudioBlob, getMiniMaxParamVersion, prepareMiniMaxSpeechText, stripEmotionTags, VOICE_ACTING_GUIDE } from '../utils/minimaxTts';
+import { callVoiceTranslationPrompt, extractVoiceTag } from '../utils/callVoiceTranslation';
+import { VIDEO_CONVERSATION_GUIDE } from '../utils/videoConversationPrompt';
+import { getFishVoiceActingGuide, stripFishMarkupForDisplay } from '../utils/fishAudioTts';
 import { resolveTtsProvider, getElevenLabsModel, getTtsProvider, getVoicePromptOverride } from '../utils/ttsProvider';
 import { getElevenLabsVoiceActingGuide, stripElevenLabsMarkupForDisplay } from '../utils/elevenLabsTts';
 import { canSynthesizeSpeech, stripTtsMarkupForDisplay, synthesizeSpeechDetailed as synthesizeSpeechRoutedDetailed } from '../utils/ttsRouter';
-import { CANTONESE_VOICE_SUPPORT_NOTE, VOICE_LANGUAGE_OPTIONS, voiceLanguageAnalyticsValue, voiceLanguagePromptLabel } from '../utils/voiceLanguage';
-import { startStt, isSttSupported, type SttSession } from '../utils/speechToText';
+import { CANTONESE_VOICE_SUPPORT_NOTE, VOICE_LANGUAGE_OPTIONS, voiceLanguageAnalyticsValue } from '../utils/voiceLanguage';
+import {
+  startStt,
+  isAudioRecordingSupported,
+  resolveSttProvider,
+  isSttProviderConfigured,
+  getSttProviderLabel,
+  STT_PROVIDER_OPTIONS,
+  type SttSession,
+} from '../utils/speechToText';
 import { ContextBuilder } from '../utils/context';
 import { resolveCharTimeZone } from '../utils/timezone';
 import {
@@ -30,15 +51,13 @@ import { PRESET_THEMES } from '../components/chat/ChatConstants';
 import { CharacterGroupFilterBar, filterCharactersByGroup, GROUP_FILTER_ALL } from '../components/character/CharacterGroupFilter';
 import VRMVideoCallStage from '../components/call/VRMVideoCallStage';
 import Live2DActionSettings from '../components/call/Live2DActionSettings';
-import VRoidBetaWarning from '../components/call/VRoidBetaWarning';
+import { useCallAvatarSetup } from '../components/call/useCallAvatarSetup';
 import UserCameraModePicker, { type UserCameraMode } from '../components/call/UserCameraModePicker';
 import CallSetupGuide, { type CallSetupGuideStep } from '../components/call/CallSetupGuide';
 import CallPreferencesSheet from '../components/call/CallPreferencesSheet';
-import CallUpdateAnnouncement from '../components/call/CallUpdateAnnouncement';
-import { deleteAvatarModel, inspectAvatarFile, saveAvatarModel } from '../utils/avatarModelStore';
-import { getLive2DAIActions, prewarmLive2DModelSource, saveLive2DModelFromFiles, saveLive2DModelFromZip, upgradeLive2DAutoPermissions, type Live2DAvatarConfig } from '../utils/live2dModelStore';
+import { getLive2DAIActions, prewarmLive2DModelSource, upgradeLive2DAutoPermissions, type Live2DAvatarConfig } from '../utils/live2dModelStore';
 import { preloadLive2DRuntime } from '../utils/live2dCore';
-import { buildThinkingChainPrompt } from '../utils/thinkingChainPrompt';
+import { buildThinkingChainPrompt, getThinkingChainSettings } from '../utils/thinkingChainPrompt';
 import { parseCallAssistantMessage, stripCallTextFormatting, type ParsedCallReply } from '../utils/callReplyFormat';
 import { runCallMemoryPalacePostFlow } from '../utils/memoryPalace/callPostFlow';
 import {
@@ -68,9 +87,7 @@ import {
 import { CallAudioFeed, shouldKeepNativeCallAudio } from '../utils/callAudioFeed';
 import {
   loadCallPreferences,
-  markCallUpdateAnnouncementSeen,
   saveCallPreferences,
-  shouldShowCallUpdateAnnouncement,
   type CallPreferences,
 } from '../utils/callPreferences';
 import {
@@ -87,6 +104,7 @@ import {
 } from '../utils/avatarTouch';
 import { dataUrlToBlob, deleteBlobRef, isBlobRef, putImageBlob, useBlobRefUrl } from '../utils/blobRef';
 import TokenImg from '../components/os/TokenImg';
+import BackButton from '../components/os/BackButton';
 import { CALL_LIGHT_THEME_CSS } from '../components/call/callLightTheme';
 import AvatarTouchFeedback, { type AvatarTouchEffect } from '../components/call/AvatarTouchFeedback';
 import { isBuiltinSullyLive2D, setBuiltinSullyLive2DQuality, type BuiltinSullyLive2DQuality } from '../utils/builtinSullyLive2D';
@@ -104,6 +122,7 @@ import {
   USER_CAMERA_SNAPSHOT_SYSTEM_NOTE,
 } from '../utils/userCameraSnapshot';
 import { markAmsgStateDirty } from '../utils/amsgStateSync';
+import { syncCloudAwayTaskFromRecent } from '../utils/awayMessage';
 import { trackEvent } from '../utils/analytics';
 import { fetchBlobForShare, shareOrDownloadBlob } from '../utils/shareExport';
 import { getPendingReplyText } from '../utils/pendingReply';
@@ -115,11 +134,17 @@ import {
   listCompanionDateOutfits,
   normalizeCompanionSkinSetId,
   resolveCompanionPortrait,
-  type CompanionAvatarSource,
 } from '../utils/companionAvatar';
-import { addCompanionModelOutfit, addUploadedCompanionOutfit } from '../utils/companionWardrobe';
 import VoiceFavoriteActionSheet from '../components/voice/VoiceFavoriteActionSheet';
+import StreamingVoiceBar from '../components/voice/StreamingVoiceBar';
+import { useStreamingVoice } from '../hooks/useStreamingVoice';
+import { useLocalBackHandler } from '../hooks/useLocalBackHandler';
+import { IncrementalCallSpeech } from '../utils/incrementalCallSpeech';
+import { streamElevenLabsSpeech, type StreamedVoice } from '../utils/elevenLabsStream';
 import { getVoiceFavorite, removeVoiceFavorite, saveVoiceFavorite } from '../utils/voiceFavorites';
+import { useConfirmDialog } from '../hooks/useConfirmDialog';
+import AppLockScreen from '../components/os/AppLockScreen';
+import { findAppLock, readAppLockSettings, useAppLocks } from '../utils/appLock';
 type CallState = 'idle' | 'connecting' | 'listening' | 'thinking' | 'speaking' | 'ended' | 'error';
 type CallMode = 'voice' | 'video';
 type VideoCallLayout = 'stage' | 'story' | 'mini';
@@ -149,20 +174,12 @@ type CallRecord = {
   mode?: CallMode;
   transcript: CallBubble[];
 };
-type PendingVRoidImport = {
-  file: File;
-  characterId: string;
-  projectFile: boolean;
-};
 const VIDEO_CALL_LAYOUT_KEY = 'sully-call-video-layout-v1';
 const FAKE_USER_CAMERA_IMAGE_KEY = 'sully-call-fake-camera-image-v1';
 const USER_CAMERA_PREVIEW_SIZE_KEY = 'sully-call-camera-preview-size-v1';
 const CALL_SETUP_GUIDE_KEY = 'sully-call-setup-guide-v2';
-// Four 8-bit PCM silent samples. Playing this exact call audio element from the
-// user's “接通” gesture primes iOS media playback before the async TTS response arrives.
-const SILENT_CALL_AUDIO_DATA_URL = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQQAAACAgICA';
 const VIDEO_CALL_LAYOUTS: Array<{ id: VideoCallLayout; name: string; hint: string }> = [
-  { id: 'stage', name: '沉浸', hint: '角色最大，聊天收成字幕' },
+  { id: 'stage', name: '沉浸', hint: '展开角色画面，聊天收成字幕' },
   { id: 'story', name: '剧情', hint: '角色与完整对话均衡展示' },
   { id: 'mini', name: '轻巧', hint: '缩小舞台，留更多聊天空间' },
 ];
@@ -189,7 +206,7 @@ const loadUserCameraPreviewSize = (): UserCameraPreviewSize => {
 };
 const buildMiniMaxErrorMessage = (rawMessage: string, traceId?: string): string => {
   const msg = (rawMessage || '').trim();
-  if (/insufficient\s*balance/i.test(msg)) return 'MiniMax 余额不足，请到 MiniMax 控制台充值后重试。';
+  if (/insufficient\s*balance/i.test(msg)) return 'MiniMax 账号余额不足。';
   if (/login\s*fail/i.test(msg) || /authorization/i.test(msg)) return 'MiniMax 鉴权失败，请检查 MiniMax Key 是否正确、是否有权限。';
   return traceId ? `${msg}（trace_id: ${traceId}）` : msg;
 };
@@ -296,19 +313,6 @@ const CALL_SPARKLES = [
   { top: '48%', left: '54%', s: 2 }, { top: '12%', left: '58%', s: 2 },
   { top: '78%', left: '64%', s: 3 }, { top: '64%', left: '38%', s: 2 },
 ];
-/** 从 AI 回复中提取 <语音 emotion="…">…</语音> 标签内容 + emotion（兼容繁体 語音、无属性）
- *  先跑 normalizeVoiceTags 自愈（未闭合/孤儿闭合/全角符号/属性写歪）——通话是 LLM 原文直达，
- *  没有落库 sanitize 兜底，掉格式的标签会直接被念出来。 */
-const extractVoiceTag = (text: string): { display: string; speech: string; voiceText: string; emotion?: string } => {
-  text = normalizeVoiceTags(text);
-  const match = text.match(/<[语語]音(?:[^>]*?emotion\s*=\s*["']?([a-zA-Z]+)["']?)?[^>]*>([\s\S]*?)<\/\s*[语語]音\s*>/);
-  if (!match) return { display: text, speech: '', voiceText: '', emotion: undefined };
-  const rawEmotion = (match[1] || '').trim().toLowerCase();
-  const emotion = VALID_EMOTIONS.has(rawEmotion) ? rawEmotion : undefined;
-  const voiceText = match[2].trim();
-  const display = text.replace(/<[语語]音[^>]*>[\s\S]*?<\/\s*[语語]音\s*>/g, '').trim();
-  return { display, speech: voiceText, voiceText, emotion };
-};
 const splitTextForTts = (rawText: string, maxChunkLen = 120): string[] => {
   const normalized = rawText.replace(/\s+/g, ' ').trim();
   if (!normalized) return [];
@@ -348,11 +352,11 @@ const SOUND_TAG_META: Record<string, string> = {
 };
 const SOUND_TAG_NAMES = Object.keys(SOUND_TAG_META).join('|');
 const SOUND_TAG_SPLIT_RE = new RegExp(`(（[^（）\\n]{1,48}）|\\((?:${SOUND_TAG_NAMES})\\)|\\n)`, 'gi');
-// 迷你声波条——呼应通话界面的波形主题，纯矢量（恒为浅色，避免深色主题下看不见）
+// 迷你声波条——跟随所在胶囊的文字色，深浅色主题都能清楚显示
 const SoundWaveGlyph = () => (
   <span className="inline-flex items-center gap-[1.5px] align-middle" style={{ height: '0.7em' }} aria-hidden>
     {[0.4, 0.85, 0.6, 1, 0.5].map((h, i) => (
-      <span key={i} className="w-[1.5px] rounded-full" style={{ height: `${h * 100}%`, background: 'rgba(255,255,255,0.85)' }} />
+      <span key={i} className="w-[1.5px] rounded-full bg-current opacity-85" style={{ height: `${h * 100}%` }} />
     ))}
   </span>
 );
@@ -360,7 +364,7 @@ const currentVoiceActingGuide = (): string => {
   const provider = getTtsProvider();
   const custom = getVoicePromptOverride(provider);
   if (custom) return custom;
-  if (provider === 'fishaudio') return FISH_VOICE_ACTING_GUIDE;
+  if (provider === 'fishaudio') return getFishVoiceActingGuide();
   if (provider === 'elevenlabs') return getElevenLabsVoiceActingGuide(getElevenLabsModel());
   return VOICE_ACTING_GUIDE;
 };
@@ -369,7 +373,7 @@ const cleanCurrentVoiceMarkupForDisplay = (text?: string | null): string => {
   if (!text) return '';
   const provider = getTtsProvider();
   if (provider === 'fishaudio') return stripFishMarkupForDisplay(text);
-  if (provider === 'elevenlabs') return stripElevenLabsMarkupForDisplay(text);
+  if (provider === 'elevenlabs') return stripElevenLabsMarkupForDisplay(text, getElevenLabsModel());
   // MiniMax 的 (sighs)/(chuckle) 会在 renderAssistantLine 里渲染成声音动作图标，不能提前剥掉。
   return text;
 };
@@ -388,8 +392,8 @@ const renderAssistantLine = (text: string, accent = '#8b5cf6') => {
       const zh = SOUND_TAG_META[soundMatch[1].toLowerCase()];
       // 文字恒为白色，accent 只用于淡底+描边，深色主题下也清晰可读
       return (
-        <span key={`snd-${idx}`} className="inline-flex items-center gap-1 align-middle mx-0.5 px-1.5 py-[1px] rounded-full text-[0.7em] font-medium tracking-wide text-white/90"
-          style={{ background: `${accent}33`, border: '1px solid rgba(255,255,255,0.22)' }}>
+        <span key={`snd-${idx}`} className="inline-flex items-center gap-1 align-middle mx-0.5 px-1.5 py-[1px] rounded-full border border-white/20 text-[0.7em] font-medium tracking-wide text-white/90"
+          style={{ background: `${accent}33` }}>
           <SoundWaveGlyph />
           <span>{zh}</span>
         </span>
@@ -402,7 +406,7 @@ const renderAssistantLine = (text: string, accent = '#8b5cf6') => {
   });
 };
 // 语音/视频通话共用同一个 prompt 构建器：注入的上下文（核心设定、记忆、时间、
-// 历史）完全一致，mode 只切换开头的场景描写——视频里对方能看见你。
+// 历史）走相同路径，视频与电话分别使用符合当前媒介的交谈指引。
 const buildCallPrompt = (
   userName: string,
   charName?: string,
@@ -419,19 +423,18 @@ const buildCallPrompt = (
     `【当前时间】${time.dateStr} ${time.dayOfWeek} ${time.timeOfDay} ${time.timeStr}`,
     specialDates.length ? `【今日特殊】${specialDates.join('、')}` : '',
   ].filter(Boolean).join('\n');
-  const sceneOpening = mode === 'video'
+  const conversation = mode === 'video'
     ? `你是${resolvedCharName}，视频通话的另一头是${userName}。
-这不是文字，这是一通真正的视频通话。你能听到对方的呼吸、语气、停顿，也能被对方看见——你的表情和小动作都在屏幕上。
+由对方的话和本轮实际提供的画面决定聊什么。单张快照只能说明那一瞬间；只有表情线索或文字时，就顺着对方说的话聊。对方提到声音可以接着聊，别凭图片猜背景音、停留时长或镜头外发生的事。只有对方确实在外面时才聊街景。
 
-### 你正举着手机，镜头对着自己`
+${VIDEO_CONVERSATION_GUIDE}`
     : `你是${resolvedCharName}，电话那头是${userName}。
 这不是文字，这是一通真正的电话。你能听到对方的呼吸、语气、停顿。你也有自己的呼吸。
 
-### 你正拿着手机贴在耳边`;
-  const callPrompt = `${sceneOpening}
+### 你正拿着手机贴在耳边
 
 你这会儿在做什么？在哪儿？身边什么声音？
-接${mode === 'video' ? '视频' : '电话'}的时候自然地带出来就好——不用刻意交代，但也别假装你只是一个回答问题的接口。
+接电话的时候自然地带出来就好——不用刻意交代，但也别假装你只是一个回答问题的接口。
 你可能正趴在床上、正在走路、正在吃东西、正盯着窗外发呆。这些都会影响你说话的样子。
 
 ### 电话里的人不会像写作文一样说话
@@ -471,7 +474,9 @@ const buildCallPrompt = (
 一般来说 2-4 句就够了，但要有内容——不是”嗯在好”这种空气。
 有时候一句话就够了，前提是那句话足够有分量。
 聊得来的时候可以说多一点，没必要每次都控制字数。
-关键是：**让对方觉得你真的在听、真的在聊，而不是在执行对话任务。**
+关键是：**让对方觉得你真的在听、真的在聊，而不是在执行对话任务。**`;
+
+  const callPrompt = `${conversation}
 
 ### 让声音有情绪（重要——直接写进文本，不要靠旁白）
 
@@ -487,33 +492,26 @@ ${currentVoiceActingGuide()}
 ### 底线
 
 只输出你在电话里会**说出口**的话。不要输出 [通话]、[聊天]、[约会] 这类系统标记，不要输出时间戳。`;
-  const langLabel = voiceLang ? voiceLanguagePromptLabel(voiceLang) : '';
-  const voiceLangPrompt = voiceLang ? `### 语音语种翻译
-
-用户开启了语音语种功能，选择的语种是：${langLabel}（${voiceLang}）。
-
-你的回复格式必须是：
-1. 先用中文自然地写出你要说的话（给对方看的文字，中文舞台指示写在这里没关系）
-2. 然后换行，在 <语音> 标签里写出这句话的${langLabel}翻译——这才是真正会被读出来的部分。可选地用 emotion 属性标整句情绪：\`<语音 emotion="happy">…</语音>\`（情绪只能取 happy/sad/angry/fearful/disgusted/surprised/calm/fluent）
-
-示例：
-啊，我知道了
-<语音 emotion="happy">Okay, I get it now!</语音>
-
-你说真的？那也太离谱了吧。
-<语音 emotion="surprised">Wait... are you serious? That's insane.</语音>
-
-要求：
-- <语音> 里的翻译要自然口语化，不要机翻味，要符合你的角色性格
-- <语音> 里只写会被朗读的文字；演出标记继续遵守上方「当前引擎规则」，不要混用其它引擎语法，也不要写中文舞台旁白
-- 每条消息只有一个 <语音> 标签，emotion 属性可选；情绪不强就别加
-- 中文部分和 <语音> 部分表达的意思要一致` : '';
+  const voiceLangPrompt = callVoiceTranslationPrompt(voiceLang);
   return [coreContext, timeContext, callPrompt, voiceLangPrompt].filter(Boolean).join('\n\n');
 };
 const CallApp: React.FC = () => {
-  const { closeApp, openApp, characters, activeCharacterId, addToast, apiConfig, userProfile, customThemes, suspendCall, suspendedCall, clearSuspendedCall, updateCharacter, characterGroups, groups, realtimeConfig, memoryPalaceConfig } = useOS();
+  const { closeApp, openApp, characters, activeCharacterId, addToast, apiConfig, apiPresets, updateApiConfig, userProfile: baseUserProfile, customThemes, suspendCall, suspendedCall, clearSuspendedCall, updateCharacter, saveLive2DAction, characterGroups, groups, realtimeConfig, memoryPalaceConfig } = useOS();
+  const { requestConfirm, confirmDialog } = useConfirmDialog({ portal: true });
 
   const [viewMode, setViewMode] = useState<ViewMode>('role-select');
+  // 联系人被锁、设置里勾了「同时拦电话」时，只在拨出那一步拦；恢复挂起的通话不经过拨出，照常接回。
+  const appLocks = useAppLocks();
+  const [blockedCallCharId, setBlockedCallCharId] = useState<string | null>(null);
+  const callLockFor = (charId?: string | null) => charId && readAppLockSettings().chatAlsoCall ? findAppLock(appLocks, 'chat', charId, Date.now()) : null;
+  const blockedCallLock = blockedCallCharId ? findAppLock(appLocks, 'chat', blockedCallCharId, Date.now()) : null;
+  useEffect(() => { if (blockedCallCharId && !blockedCallLock) setBlockedCallCharId(null); }, [blockedCallCharId, blockedCallLock]);
+  useAppShortcut(ShortcutAppID.Call, intent => {
+    if (callState !== 'idle') { addToast('请先结束当前通话，再切换快捷入口', 'info'); return; }
+    const index = characters.findIndex(c => c.id === intent.characterId);
+    if (index >= 0) { setSelectedCharId(characters[index].id); setRoleGroupId(GROUP_FILTER_ALL); setRolePage(Math.floor(index / ROLES_PER_PAGE)); }
+    setViewMode(intent.entryId === 'history' ? 'history' : 'role-select');
+  });
   const [selectedCharId, setSelectedCharId] = useState<string>(activeCharacterId || characters[0]?.id || '');
   const ROLES_PER_PAGE = 6;
   const [roleGroupId, setRoleGroupId] = useState<string>(GROUP_FILTER_ALL); // 选人页的分组筛选
@@ -528,8 +526,8 @@ const CallApp: React.FC = () => {
     catch { return 'voice'; }
   });
   const [callPreferences, setCallPreferences] = useState<CallPreferences>(loadCallPreferences);
+  const callViewport = useCallComposerViewport(callMode === 'video' && viewMode === 'in-call');
   const [showCallPreferences, setShowCallPreferences] = useState(false);
-  const [showCallUpdateAnnouncement, setShowCallUpdateAnnouncement] = useState(shouldShowCallUpdateAnnouncement);
   useEffect(() => saveCallPreferences(callPreferences), [callPreferences]);
   // 电话 App 独立的浅色主题偏好（覆盖选人页/通话中/视频/记录页）
   const [callTheme, setCallTheme] = useState<'dark' | 'light'>(() => {
@@ -545,15 +543,41 @@ const CallApp: React.FC = () => {
   const [bubbles, setBubbles] = useState<CallBubble[]>([]);
   const [callRecords, setCallRecords] = useState<CallRecord[]>([]);
   const [currentSessionId, setCurrentSessionId] = useState<string>(() => `call-${Date.now()}`);
+  const streamingVoice = useStreamingVoice(`${selectedCharId}:${currentSessionId}:${viewMode}`);
+  const [incrementalVoice, setIncrementalVoice] = useState(() => {
+    try { return localStorage.getItem('sully-call-incremental-voice') !== 'off'; } catch { return true; }
+  });
+  useEffect(() => { try { localStorage.setItem('sully-call-incremental-voice', incrementalVoice ? 'on' : 'off'); } catch { /* storage unavailable */ } }, [incrementalVoice]);
+  const callTextAbortRef = useRef<AbortController | null>(null);
+  const streamedCallAudio = useRef(new Map<string, StreamedVoice>());
+  const streamedAutoPlayed = useRef(new Set<string>());
+  useEffect(() => () => { callTextAbortRef.current?.abort(); }, [selectedCharId, currentSessionId, viewMode]);
+  useEffect(() => () => { streamedCallAudio.current.clear(); streamedAutoPlayed.current.clear(); }, [selectedCharId, currentSessionId]);
   const [draftInput, setDraftInput] = useState('');
   const [isListening, setIsListening] = useState(false);
+  const [isTranscribing, setIsTranscribing] = useState(false);
   const sttSessionRef = useRef<SttSession | null>(null);
-  const sttSupported = useMemo(() => isSttSupported(), []);
+  const activeSttProvider = resolveSttProvider(apiConfig);
   const [audioUrl, setAudioUrl] = useState<string>('');
   const [traceId, setTraceId] = useState<string>('');
   const [errorMessage, setErrorMessage] = useState('');
   const [isSpeakerOn, setIsSpeakerOn] = useState(true);
   const [isAudioPlaying, setIsAudioPlaying] = useState(false);
+  useEffect(() => {
+    if (!streamingVoice.state) return;
+    const playing = streamingVoice.state.status === 'playing';
+    setIsAudioPlaying(playing);
+    getAudioFeed().useStreamAnalyser(playing ? streamingVoice.analyserRef.current : null);
+    getAudioFeed().setActive(playing);
+    // Keep 'thinking' while the text stream is open, so another turn cannot race it.
+    if (!callTextAbortRef.current) setCallState(previous => ['idle', 'ended'].includes(previous) ? previous : playing ? 'speaking' : 'listening');
+    if (playing && pendingCueScheduleRef.current) {
+      const pending = pendingCueScheduleRef.current;
+      pendingCueScheduleRef.current = null;
+      schedulePerformanceCues(pending.cues, pending.fallbackMs);
+    }
+    if (!playing) clearPerformanceCueTimers();
+  }, [streamingVoice.state?.status]);
   const [callStartedAt, setCallStartedAt] = useState<number | null>(null);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [showInputPanel, setShowInputPanel] = useState(true);
@@ -574,9 +598,6 @@ const CallApp: React.FC = () => {
   const [showCallSetupGuide, setShowCallSetupGuide] = useState(false);
   const [callSetupGuideStep, setCallSetupGuideStep] = useState<CallSetupGuideStep>('model');
   const [setupCameraMode, setSetupCameraMode] = useState<UserCameraMode>('off');
-  const [avatarImportStatus, setAvatarImportStatus] = useState('');
-  const [pendingVRoidImport, setPendingVRoidImport] = useState<PendingVRoidImport | null>(null);
-  const [vroidImportBusy, setVRoidImportBusy] = useState(false);
   // Active camera mode is intentionally never persisted: every new app session
   // starts private/off. Only the still-image token is remembered locally.
   const [userCameraMode, setUserCameraMode] = useState<UserCameraMode>('off');
@@ -611,6 +632,7 @@ const CallApp: React.FC = () => {
   const userCameraVideoRef = useRef<HTMLVideoElement | null>(null);
   const userCameraStreamRef = useRef<MediaStream | null>(null);
   const userCameraRequestRef = useRef(0);
+  const [userCameraFacing, setUserCameraFacing] = useState<'user' | 'environment'>('user');
   const detectedUserEmotionTimerRef = useRef<number | null>(null);
   const callSetupGuideOpenRef = useRef(false);
   useEffect(() => {
@@ -646,7 +668,7 @@ const CallApp: React.FC = () => {
     clearDetectedUserEmotion();
     releaseUserCameraEmotionDetector();
   };
-  const startUserCamera = async (nextMode: Extract<UserCameraMode, 'emotion' | 'snapshot'>) => {
+  const startUserCamera = async (nextMode: Extract<UserCameraMode, 'emotion' | 'snapshot'>, facing = userCameraFacing) => {
     if (userCameraLoading) return;
     if (!navigator.mediaDevices?.getUserMedia) {
       addToast('当前浏览器不支持摄像头，或页面不是安全连接', 'error');
@@ -654,9 +676,15 @@ const CallApp: React.FC = () => {
     }
     const requestId = ++userCameraRequestRef.current;
     setUserCameraLoading(true);
+    // Mobile devices often cannot open the opposite camera until the old one is released.
+    const previousStream = userCameraStreamRef.current;
+    userCameraStreamRef.current = null;
+    previousStream?.getTracks().forEach(track => track.stop());
+    if (userCameraVideoRef.current) userCameraVideoRef.current.srcObject = null;
+    clearDetectedUserEmotion();
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'user', width: { ideal: 480 }, height: { ideal: 640 }, frameRate: { ideal: 15, max: 24 } },
+        video: { facingMode: { ideal: facing }, width: { ideal: 480 }, height: { ideal: 640 }, frameRate: { ideal: 15, max: 24 } },
         audio: false,
       });
       if (requestId !== userCameraRequestRef.current) {
@@ -669,6 +697,8 @@ const CallApp: React.FC = () => {
         if (userCameraStreamRef.current === stream) stopUserCamera();
       }, { once: true });
       userCameraStreamRef.current = stream;
+      const actualFacing = track.getSettings().facingMode;
+      setUserCameraFacing(actualFacing === 'user' || actualFacing === 'environment' ? actualFacing : facing);
       setUserCameraMode(nextMode);
       setShowUserCameraModePicker(false);
       if (nextMode === 'emotion') {
@@ -682,6 +712,7 @@ const CallApp: React.FC = () => {
         releaseUserCameraEmotionDetector();
       }
     } catch (error: any) {
+      if (requestId !== userCameraRequestRef.current) return;
       const denied = error?.name === 'NotAllowedError' || error?.name === 'PermissionDeniedError';
       addToast(denied ? '没有获得摄像头权限' : (error?.message || '摄像头开启失败'), 'error');
       stopUserCamera();
@@ -725,6 +756,13 @@ const CallApp: React.FC = () => {
     input.click();
   };
   const removeFakeUserCameraImage = async () => {
+    const confirmed = await requestConfirm({
+      title: '移除虚拟摄像头图片？',
+      message: '确定移除当前保存的虚拟摄像头静态图片吗？',
+      confirmText: '移除',
+      variant: 'danger',
+    });
+    if (!confirmed) return;
     const previous = fakeUserCameraRef;
     setFakeUserCameraRef('');
     try { localStorage.removeItem(FAKE_USER_CAMERA_IMAGE_KEY); } catch { /* private WebView */ }
@@ -774,7 +812,7 @@ const CallApp: React.FC = () => {
     try {
       const result = await detectUserCameraEmotion(video);
       // Camera may have been turned off while the three-frame sample was running.
-      if (!result || !userCameraStreamRef.current?.active || userCameraMode !== 'emotion') return '';
+      if (!result || userCameraStreamRef.current !== stream || !stream.active || userCameraMode !== 'emotion') return '';
       revealDetectedUserEmotion(result);
       return buildUserCameraEmotionPrompt(result);
     } catch (error) {
@@ -799,7 +837,7 @@ const CallApp: React.FC = () => {
     if (!video || !userCameraEnabled || !stream) return;
     video.srcObject = stream;
     void video.play().catch(() => { /* muted inline preview can retry after the next user gesture */ });
-  }, [userCameraEnabled, userCameraMode]);
+  }, [userCameraEnabled, userCameraMode, userCameraLoading]);
   useEffect(() => {
     if (viewMode === 'in-call' && callMode === 'video') return;
     if (userCameraMode !== 'off' || userCameraLoading) stopUserCamera();
@@ -834,13 +872,30 @@ const CallApp: React.FC = () => {
   // VRM 模型的自定义表情名（加载时由画布回传），喂给基础版主模型或高质量导演。
   const vrmExpressionsRef = useRef<string[]>([]);
   const selectedChar = useMemo(() => characters.find(c => c.id === selectedCharId) || null, [characters, selectedCharId]);
+  const userProfile = useMemo(() => selectedChar ? resolveCharacterUser(baseUserProfile, selectedChar) : baseUserProfile, [baseUserProfile, selectedChar]);
+  const roleCamera = useRoleCamera(selectedChar, next => {
+    if (selectedChar) updateCharacter(selectedChar.id, current => ({
+      companionAvatar: { version: 1, source: 'model', ...current.companionAvatar, videoCallCameraChoice: next === 'configured' ? undefined : next },
+    }));
+  });
+  const placement = {
+    value: normalizePlacement(selectedChar?.companionAvatar?.callPlacements?.video),
+    save: (value: CallRolePlacement) => {
+      if (selectedChar) updateCharacter(selectedChar.id, previous => patchCallPlacement(previous, 'video', value));
+    },
+  };
+  const [placementOpen, setPlacementOpen] = useState(false);
+  const placementButton = useRef<HTMLButtonElement>(null);
+  const closePlacement = () => { setPlacementOpen(false); placementButton.current?.focus(); };
+  useLocalBackHandler(() => { closePlacement(); return true; }, 25, placementOpen && viewMode === 'in-call');
+  useEffect(() => { setPlacementOpen(false); }, [viewMode, selectedCharId]);
   const selectedVisualSource = companionAvatarSource(selectedChar);
   const selectedDateOutfits = useMemo(() => listCompanionDateOutfits(selectedChar), [selectedChar]);
   const selectedDateOutfitId = normalizeCompanionSkinSetId(selectedChar?.companionAvatar?.skinSetId);
   const selectedDateOutfit = selectedDateOutfits.find(outfit => outfit.id === selectedDateOutfitId) || selectedDateOutfits[0];
-  const staticVideoAvatarActive = selectedVisualSource === 'upload' || selectedVisualSource === 'date';
-  const staticVideoPortrait = selectedChar && staticVideoAvatarActive
-    ? resolveCompanionPortrait(selectedChar, avatarPerformance.emotion, avatarPerformance.faces || [])
+  const staticVideoSource = roleCamera.view === 'upload' || roleCamera.view === 'date' ? roleCamera.view : undefined;
+  const staticVideoPortrait = selectedChar && staticVideoSource
+    ? resolveCompanionPortrait(selectedChar, avatarPerformance.emotion, avatarPerformance.faces || [], staticVideoSource)
     : undefined;
   const staticVideoExpressionKey = companionExpressionKey(avatarPerformance.emotion, avatarPerformance.faces || []);
   const hasSelectedVideoVisual = selectedVisualSource === 'model'
@@ -850,9 +905,14 @@ const CallApp: React.FC = () => {
       : hasDatePortraits(selectedChar);
   // 通话与普通聊天共用主动消息的云端快照。每个落库点都打脏，微任务会把同一轮
   // 的多次调用合并；这样用户通话后立刻关 App，也不会让角色漏掉刚发生的内容。
-  const markCallTurnDirty = () => {
+  const markCallTurnDirty = (opts?: { syncAway?: boolean }) => {
     if (!selectedChar) return;
     markAmsgStateDirty({ char: selectedChar, userProfile, groups, realtimeConfig });
+    if (opts?.syncAway !== false && selectedChar.awayMessage?.enabled && userProfile) {
+      void syncCloudAwayTaskFromRecent({
+        char: selectedChar, userProfile, groups, realtimeConfig, apiConfig, updateCharacter,
+      });
+    }
   };
   const selectedAvatar = selectedChar?.videoAvatar;
   const selectedBuiltinSullyAvatar = isBuiltinSullyLive2D(selectedAvatar) ? selectedAvatar : null;
@@ -915,113 +975,14 @@ const CallApp: React.FC = () => {
     audioFeedRef.current = null;
   }, []);
 
-  const bindVideoAvatar = (character: CharacterProfile, videoAvatar: NonNullable<CharacterProfile['videoAvatar']>) => {
-    const previous = character.videoAvatar;
-    const modelPatch = previous?.format === videoAvatar.format
-      ? addCompanionModelOutfit(character, videoAvatar)
-      : {
-          videoAvatar,
-          videoAvatarWardrobe: (character.videoAvatarWardrobe || []).filter(model => model.format === videoAvatar.format),
-        };
-    updateCharacter(character.id, {
-      ...modelPatch,
-      companionAvatar: {
-        version: 1,
-        ...character.companionAvatar,
-        source: 'model',
-      },
+  const { chooseAvatarModel, chooseLive2DDirectory, chooseStaticAvatarImage, chooseVideoAvatarSource, avatarImportOverlay, vroidBetaOverlay, confirmDialog: avatarConfirmDialog } =
+    useCallAvatarSetup(selectedChar, () => setCallMode('video'), format => {
+      if (format === 'live2d') {
+        setLive2DWardrobeOnboarding(true);
+        setShowLive2DSettings(true);
+      }
+      if (callSetupGuideOpenRef.current) setCallSetupGuideStep('camera');
     });
-    setCallMode('video');
-    if (videoAvatar.format === 'live2d') {
-      setLive2DWardrobeOnboarding(true);
-      setShowLive2DSettings(true);
-    }
-    if (callSetupGuideOpenRef.current) setCallSetupGuideStep('camera');
-    addToast(
-      videoAvatar.format === 'live2d'
-        ? `${videoAvatar.fileName} 导入完成：请标记哪些按键动作属于服装切换`
-        : `${videoAvatar.fileName} 已绑定给 ${character.name}`,
-      'success',
-    );
-    if (previous?.assetId !== videoAvatar.assetId && previous?.format !== videoAvatar.format) {
-      void deleteAvatarModel(previous).catch(() => { /* orphan GC can clean later */ });
-    }
-  };
-
-  const chooseStaticAvatarImage = () => {
-    if (!selectedChar) {
-      addToast('先选择一个角色', 'info');
-      return;
-    }
-    const character = selectedChar;
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = '.png,.gif,image/png,image/gif';
-    input.style.display = 'none';
-    document.body.appendChild(input);
-    const removeInput = () => { if (input.parentElement) input.remove(); };
-    window.addEventListener('focus', () => window.setTimeout(removeInput, 1200), { once: true });
-    input.onchange = async () => {
-      const file = input.files?.[0];
-      if (!file) return removeInput();
-      const extension = file.name.split('.').pop()?.toLowerCase();
-      if (!['png', 'gif'].includes(extension || '') || !['image/png', 'image/gif'].includes(file.type)) {
-        addToast('静态形象仅支持 PNG / GIF', 'error');
-        return removeInput();
-      }
-      if (file.size > 20 * 1024 * 1024) {
-        addToast('图片超过 20 MB，请压缩后再导入', 'error');
-        return removeInput();
-      }
-      try {
-        const imageRef = await putImageBlob(file);
-        updateCharacter(character.id, {
-          companionAvatar: addUploadedCompanionOutfit(character.companionAvatar, {
-            id: imageRef,
-            imageRef,
-            fileName: file.name,
-            mimeType: file.type,
-            importedAt: Date.now(),
-          }),
-        });
-        setCallMode('video');
-        if (callSetupGuideOpenRef.current) setCallSetupGuideStep('camera');
-        trackEvent('导入桌面静态形象', { 格式: file.type === 'image/gif' ? 'GIF' : 'PNG' });
-        addToast(`${file.name} 已设为桌面与视频通话形象`, 'success');
-      } catch (error: any) {
-        addToast(error?.message || '静态形象导入失败', 'error');
-      } finally {
-        removeInput();
-      }
-    };
-    input.click();
-  };
-
-  const chooseVideoAvatarSource = (source: CompanionAvatarSource) => {
-    if (!selectedChar) return;
-    if (source === 'model' && !selectedChar.videoAvatar) {
-      chooseAvatarModel();
-      return;
-    }
-    if (source === 'upload' && !selectedChar.companionAvatar?.imageRef) {
-      chooseStaticAvatarImage();
-      return;
-    }
-    if (source === 'date' && !hasDatePortraits(selectedChar)) {
-      addToast('还没有见面立绘，先去见面模式补一套表情', 'info');
-      openApp(AppID.Date);
-      return;
-    }
-    updateCharacter(selectedChar.id, {
-      companionAvatar: {
-        version: 1,
-        ...selectedChar.companionAvatar,
-        source,
-      },
-    });
-    setCallMode('video');
-    addToast(source === 'model' ? '视频通话已使用动态模型' : source === 'date' ? '视频通话已沿用见面立绘' : '视频通话已使用静态图片', 'success');
-  };
 
   const chooseBuiltinSullyQuality = (quality: BuiltinSullyLive2DQuality) => {
     if (!selectedChar || !selectedBuiltinSullyAvatar || selectedBuiltinSullyAvatar.builtinQuality === quality) return;
@@ -1055,134 +1016,6 @@ const CallApp: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [viewMode, callMode, selectedChar?.id, selectedChar?.videoAvatar?.assetId, selectedVisualSource]);
 
-  const chooseAvatarModel = () => {
-    if (!selectedChar) {
-      addToast('先选择一个角色', 'info');
-      return;
-    }
-    const character = selectedChar;
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = '.vrm,.vroid,.zip,model/gltf-binary,application/zip';
-    input.style.display = 'none';
-    document.body.appendChild(input);
-    const removeInput = () => { if (input.parentElement) input.remove(); };
-    window.addEventListener('focus', () => window.setTimeout(removeInput, 1200), { once: true });
-    input.onchange = async () => {
-      const file = input.files?.[0];
-      if (!file) return removeInput();
-      // 挑到文件之后有五种结局，过去只有 toast，「多少人卡在导入这一步」在数据里是空白。
-      // 两条路共用一个 catch，先按扩展名把来源定死，报错时才分得清是哪条挂的。
-      // 来源和结果都是这里写死的字面量，文件名和报错原文一个字都不带。
-      const source = /\.zip$/i.test(file.name) ? 'Live2D ZIP' : 'VRM';
-      try {
-        if (/\.zip$/i.test(file.name)) {
-          if (file.size > 200 * 1024 * 1024) {
-            trackEvent('导入通话形象', { 来源: source, 结果: '体积超限' });
-            addToast('Live2D ZIP 超过 200 MB，移动端很可能无法稳定解压加载', 'error');
-            return;
-          }
-          void preloadLive2DRuntime().catch(() => { /* loading UI will surface a retryable error */ });
-          setAvatarImportStatus('正在打开 Live2D ZIP，请耐心等待…');
-          bindVideoAvatar(character, await saveLive2DModelFromZip(file, setAvatarImportStatus));
-          trackEvent('导入通话形象', { 来源: source, 结果: '成功' });
-          return;
-        }
-        setAvatarImportStatus('正在检查 VRM 模型…');
-        const inspection = await inspectAvatarFile(file);
-        if (inspection.kind === 'vroid-project') {
-          // .vroid 工程文件只弹说明、不导入，跟「文件坏了」是两回事，单独占一档。
-          trackEvent('导入通话形象', { 来源: source, 结果: '要先导出VRM' });
-          setPendingVRoidImport({ file, characterId: character.id, projectFile: true });
-          return;
-        }
-        if (inspection.kind === 'unsupported') {
-          trackEvent('导入通话形象', { 来源: source, 结果: '格式不支持' });
-          addToast(inspection.reason, 'error');
-          return;
-        }
-        if (file.size > 80 * 1024 * 1024) {
-          trackEvent('导入通话形象', { 来源: source, 结果: '体积超限' });
-          addToast('模型超过 80 MB，移动端通话可能无法稳定加载，请在导出时降低纹理尺寸', 'error');
-          return;
-        }
-        // VRM 到这里只是通过体检，真正落库在确认 beta 提示之后，成功与否由 confirmVRoidImport 记。
-        setPendingVRoidImport({ file, characterId: character.id, projectFile: false });
-      } catch (error: any) {
-        trackEvent('导入通话形象', { 来源: source, 结果: '失败' });
-        addToast(error?.message || '模型导入失败', 'error');
-      } finally {
-        setAvatarImportStatus('');
-        removeInput();
-      }
-    };
-    input.click();
-  };
-
-  const confirmVRoidImport = async () => {
-    const pending = pendingVRoidImport;
-    if (!pending || pending.projectFile || vroidImportBusy) return;
-    const character = charactersRef.current.find(item => item.id === pending.characterId);
-    if (!character) {
-      setPendingVRoidImport(null);
-      addToast('原角色已不存在，已取消导入', 'error');
-      return;
-    }
-    setVRoidImportBusy(true);
-    setAvatarImportStatus('正在保存 VRM 测试模型…');
-    try {
-      const videoAvatar = await saveAvatarModel(pending.file);
-      bindVideoAvatar(character, videoAvatar);
-      trackEvent('导入通话形象', { 来源: 'VRM', 结果: '成功' });
-      setPendingVRoidImport(null);
-    } catch (error: any) {
-      trackEvent('导入通话形象', { 来源: 'VRM', 结果: '失败' });
-      addToast(error?.message || 'VRM 测试模型导入失败；原模型未被覆盖', 'error');
-    } finally {
-      setAvatarImportStatus('');
-      setVRoidImportBusy(false);
-    }
-  };
-
-  const chooseLive2DDirectory = () => {
-    if (!selectedChar) {
-      addToast('先选择一个角色', 'info');
-      return;
-    }
-    void preloadLive2DRuntime().catch(() => { /* loading UI will surface a retryable error */ });
-    const character = selectedChar;
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.multiple = true;
-    input.setAttribute('webkitdirectory', '');
-    input.setAttribute('directory', '');
-    input.style.display = 'none';
-    document.body.appendChild(input);
-    const removeInput = () => { if (input.parentElement) input.remove(); };
-    window.addEventListener('focus', () => window.setTimeout(removeInput, 1200), { once: true });
-    input.onchange = async () => {
-      const files = Array.from(input.files || []);
-      if (!files.length) return removeInput();
-      try {
-        const totalSize = files.reduce((sum, file) => sum + file.size, 0);
-        if (totalSize > 250 * 1024 * 1024) {
-          trackEvent('导入通话形象', { 来源: 'Live2D 文件夹', 结果: '体积超限' });
-          addToast('Live2D 文件夹超过 250 MB，请先压缩纹理尺寸或删掉无关文件', 'error');
-          return;
-        }
-        setAvatarImportStatus(`已选择 ${files.length} 个文件，正在扫描模型…`);
-        bindVideoAvatar(character, await saveLive2DModelFromFiles(files, setAvatarImportStatus));
-        trackEvent('导入通话形象', { 来源: 'Live2D 文件夹', 结果: '成功' });
-      } catch (error: any) {
-        trackEvent('导入通话形象', { 来源: 'Live2D 文件夹', 结果: '失败' });
-        addToast(error?.message || 'Live2D 文件夹导入失败', 'error');
-      } finally {
-        setAvatarImportStatus('');
-        removeInput();
-      }
-    };
-    input.click();
-  };
   // 从角色聊天主题中提取强调色，用于通话界面的按钮和高亮
   const accentColor = useMemo(() => {
     const themeId = selectedChar?.bubbleStyle || 'default';
@@ -1220,9 +1053,21 @@ const CallApp: React.FC = () => {
   };
   const canSpeakVoice = (): boolean => isSpeakerOn && hasConfiguredVoice();
   // ── 通话语音合成统一入口：开场白 / 正常回合 / 重roll / 主动开口共用 ──
-  // MiniMax：缓存命中 → 单发合成 → 失败再分段兜底；Fish / ElevenLabs：共享 router 直接合成。
+  // ElevenLabs 使用带字幕的 PCM 流；Fish 使用共享 router；MiniMax 保留原缓存和分段逻辑。
   // 抛错或返回空 url 都表示没有可播放音频，由调用方降级为纯文字。
-  const synthesizeCallAudioUrl = async (rawText: string, emotion?: string): Promise<{ url: string; traceIds: string[] }> => {
+  const synthesizeCallAudioUrl = async (rawText: string, emotion?: string, playStream = false): Promise<{ url: string; traceIds: string[] }> => {
+    if (activeTtsProvider === 'elevenlabs') {
+      if (!selectedChar) throw new Error('未选择角色');
+      const script = extractVoiceTag(rawText).voiceText || rawText;
+      const options = { languageBoost: voiceLang || undefined, emotion };
+      const recording = playStream
+        ? await streamingVoice.speak('call', script, selectedChar, apiConfig, options)
+        : await streamElevenLabsSpeech(script, selectedChar, apiConfig, options);
+      const url = URL.createObjectURL(recording.blob);
+      streamedCallAudio.current.set(url, recording);
+      if (playStream) streamedAutoPlayed.current.add(url);
+      return { url, traceIds: [] };
+    }
     if (activeTtsProvider !== 'minimax') {
       if (!selectedChar) throw new Error('未选择角色');
       const { url } = await synthesizeSpeechRoutedDetailed(rawText, selectedChar, apiConfig, {
@@ -1270,7 +1115,7 @@ const CallApp: React.FC = () => {
       const data = await response.json();
       const statusCode = data?.base_resp?.status_code;
       if (!response.ok || (typeof statusCode === 'number' && statusCode !== 0)) {
-        throw new Error(buildMiniMaxErrorMessage(data?.base_resp?.status_msg || `调用失败（HTTP ${response.status}）`, data?.trace_id));
+        throw new Error(buildMiniMaxErrorMessage(formatUnknownError(data, '') || `调用失败（HTTP ${response.status}）`, data?.trace_id));
       }
 
       const rawAudio = data?.data?.audio;
@@ -1358,6 +1203,7 @@ const CallApp: React.FC = () => {
   };
   const callAudioPrefetchKey = (rawText: string, emotion?: string) => `${emotion || ''}\u0000${rawText}`;
   const prefetchCallAudio = (rawText: string, emotion?: string) => {
+    if (activeTtsProvider === 'elevenlabs') return;
     if (!callPreferences.voiceAutoPlay || !canSpeakVoice()) return;
     const key = callAudioPrefetchKey(rawText, emotion);
     if (prefetchedCallAudioRef.current.has(key)) return;
@@ -1376,10 +1222,10 @@ const CallApp: React.FC = () => {
     void promise.catch(() => undefined);
     prefetchedCallAudioRef.current.set(key, promise);
   };
-  const takeOrSynthesizeCallAudio = (rawText: string, emotion?: string) => {
+  const takeOrSynthesizeCallAudio = (rawText: string, emotion?: string, playStream = true) => {
     const key = callAudioPrefetchKey(rawText, emotion);
     const prefetched = prefetchedCallAudioRef.current.get(key);
-    if (!prefetched) return synthesizeCallAudioUrl(rawText, emotion);
+    if (!prefetched) return synthesizeCallAudioUrl(rawText, emotion, playStream);
     prefetchedCallAudioRef.current.delete(key);
     return prefetched;
   };
@@ -1416,21 +1262,56 @@ const CallApp: React.FC = () => {
     revokeSessionBlobs();
     sttSessionRef.current?.stop();
   }, []);
+  useEffect(() => {
+    if (activeSttProvider !== 'doubao') return;
+    const stopWhenHidden = () => { if (document.hidden) sttSessionRef.current?.stop(); };
+    document.addEventListener('visibilitychange', stopWhenHidden);
+    return () => document.removeEventListener('visibilitychange', stopWhenHidden);
+  }, [activeSttProvider]);
   // Voice input: toggle speech-to-text into the draft input box.
   const toggleStt = async () => {
-    if (isListening) { sttSessionRef.current?.stop(); trackEvent('切换语音输入', { action: 'stop' }); return; }
-    if (!sttSupported) { addToast('当前环境不支持语音输入', 'info'); return; }
+    if (isTranscribing) {
+      addToast('正在转写刚才的语音，请稍候…', 'info');
+      return;
+    }
+    if (isListening) {
+      sttSessionRef.current?.stop();
+      trackEvent('切换语音输入', { action: 'stop' });
+      return;
+    }
+    if (!activeSttProvider) {
+      addToast('请先在「设置 → 语音与写歌」填写平台 Key，并选择通话语音转文字平台', 'info');
+      return;
+    }
+    if (!isAudioRecordingSupported()) {
+      addToast('当前环境不支持麦克风录音，请检查浏览器权限或使用 HTTPS 访问', 'info');
+      return;
+    }
     try {
       setIsListening(true);
       trackEvent('切换语音输入', { action: 'start' });
-      sttSessionRef.current = await startStt('zh-CN', {
-        onPartial: (t) => setDraftInput(t),
-        onFinal: (t) => setDraftInput(t),
-        onError: (m) => { if (m) addToast(m, 'info'); },
-        onEnd: () => { setIsListening(false); sttSessionRef.current = null; },
-      });
+      const providerAtStart = resolveSttProvider(apiConfig);
+      const draftPrefix = providerAtStart === 'doubao' && draftInput.trim() ? draftInput.trimEnd() + ' ' : '';
+      sttSessionRef.current = await startStt(
+        voiceLang === 'yue' ? 'yue' : 'zh-CN',
+        {
+          onPartial: (t) => setDraftInput(draftPrefix + t),
+          onFinal: (t) => {
+            if (providerAtStart === 'doubao') {
+              setDraftInput(draftPrefix + t);
+            } else {
+              setDraftInput(prev => (prev.trim() ? `${prev.trim()} ${t}` : t));
+            }
+          },
+          onTranscribing: (busy) => setIsTranscribing(busy),
+          onError: (m) => { if (m) addToast(m, 'info'); },
+          onEnd: () => { setIsListening(false); sttSessionRef.current = null; },
+        },
+        apiConfig,
+      );
     } catch (e: any) {
       setIsListening(false);
+      setIsTranscribing(false);
       sttSessionRef.current = null;
       addToast(e?.message || '无法启动语音输入', 'error');
     }
@@ -1439,8 +1320,8 @@ const CallApp: React.FC = () => {
   const handleDownloadCallAudio = async (url?: string, ts?: number) => {
     if (!url) { addToast('这条还没有语音', 'error'); return; }
     try {
-      const fname = `${(selectedChar?.name || '通话').replace(/[\\/:*?"<>|]/g, '_')}_语音_${ts || Date.now()}.mp3`;
       const blob = await fetchBlobForShare(url, 'audio/mpeg');
+      const fname = `${(selectedChar?.name || '通话').replace(/[\\/:*?"<>|]/g, '_')}_语音_${ts || Date.now()}.${blob.type.includes('wav') ? 'wav' : 'mp3'}`;
       const result = await shareOrDownloadBlob({ blob, fileName: fname, shareTitle: `${selectedChar?.name || '通话'}的语音` });
       if (result === 'cancelled') return;
       addToast(result === 'shared' ? '已打开系统保存/分享' : '语音已开始下载', 'success');
@@ -1464,6 +1345,8 @@ const CallApp: React.FC = () => {
     if (showInputPanel) draftInputRef.current?.focus();
   }, [showInputPanel]);
   const stopPlayback = () => {
+    streamingVoice.stop();
+    getAudioFeed().useStreamAnalyser(null);
     clearSilentSpeechTimer();
     clearPerformanceCueTimers();
     if (!audioRef.current) return;
@@ -1548,9 +1431,11 @@ const CallApp: React.FC = () => {
         ? { ...bubble, cameraSnapshotRef: undefined, cameraSnapshotExpired: true }
         : bubble
     )));
-    markCallTurnDirty();
+    markCallTurnDirty({ syncAway: false });
   };
   const resetCurrentCall = () => {
+    callTextAbortRef.current?.abort();
+    callTextAbortRef.current = null;
     revokeSessionBlobs();
     stopPlayback();
     pendingAvatarTouchesRef.current = [];
@@ -1582,18 +1467,12 @@ const CallApp: React.FC = () => {
     callSetupGuideOpenRef.current = true;
     setShowCallSetupGuide(true);
   };
-  const dismissCallUpdateAnnouncement = () => {
-    markCallUpdateAnnouncementSeen();
-    setShowCallUpdateAnnouncement(false);
-    trackEvent('关闭通话功能更新提示');
-  };
   const openCallPreferencesPanel = () => {
-    markCallUpdateAnnouncementSeen();
-    setShowCallUpdateAnnouncement(false);
     setShowCallPreferences(true);
     trackEvent('打开通话偏好');
   };
   const primeCallAudioFromGesture = (forceManualPlayback = false) => {
+    if (activeTtsProvider === 'elevenlabs') streamingVoice.prime();
     if (!forceManualPlayback && (!callPreferences.voiceAutoPlay || !isSpeakerOn)) return;
     const audio = audioRef.current;
     if (!audio) return;
@@ -1607,11 +1486,13 @@ const CallApp: React.FC = () => {
     for (const element of [localCallAudioRef.current, remoteCallAudioRef.current]) {
       if (!element) continue;
       element.muted = false;
-      primeVoiceAudio(element, SILENT_CALL_AUDIO_DATA_URL);
+      // 在「接通」这次点按里先放一段静音，iOS 才允许稍后异步拿到的语音直接播放
+      primeVoiceAudio(element);
     }
   };
   const beginSelectedCall = (cameraMode: UserCameraMode = 'off') => {
     closeCallSetupGuide();
+    if (callLockFor(selectedChar?.id)) { setBlockedCallCharId(selectedChar!.id); return; }
     resetCurrentCall();
     primeCallAudioFromGesture();
     setViewMode('in-call');
@@ -1634,7 +1515,7 @@ const CallApp: React.FC = () => {
       let guideCompleted = false;
       try { guideCompleted = localStorage.getItem(CALL_SETUP_GUIDE_KEY) === 'complete'; } catch { /* private WebView */ }
       if (!guideCompleted) {
-        openCallSetupGuide(hasSelectedVideoVisual ? 'camera' : 'model');
+        openCallSetupGuide(roleCamera.view !== 'avatar' ? 'camera' : 'model');
         return;
       }
     }
@@ -1708,7 +1589,9 @@ const CallApp: React.FC = () => {
       : input;
     const taggedInput = `[${new Date().toLocaleString('zh-CN')}] [通话] ${inputWithTouch}`;
     const finalInput = timeGapHint ? `${taggedInput}\n\n${timeGapHint}` : taggedInput;
-    return [...apiMessages, { role: 'user', content: finalInput }];
+    // 历史图片按私聊同一预算收口：不收的话上下文里每张图都转成 base64 进请求体，
+    // 图多的角色一接通就把 iOS 网页进程内存撑爆、整页重载。
+    return fitChatImagesToBudget([...apiMessages, { role: 'user', content: finalInput }]);
   };
   const getAllowedModelActions = (): Array<{
     id: string;
@@ -1716,17 +1599,10 @@ const CallApp: React.FC = () => {
     kind?: 'motion' | 'expression' | 'params';
     tags?: string[];
   }> => (
-    selectedVisualSource !== 'model'
+    roleCamera.view !== 'model'
       ? []
       : selectedChar?.videoAvatar?.format === 'live2d'
-      ? selectedChar.videoAvatar.actions
-          .filter(action => action.permission === 'ai' && !action.wardrobe)
-          .sort((a, b) => {
-            const score = (action: typeof a) => (action.tags.length ? 100 : 0)
-              + (action.kind === 'motion' ? 20 : action.kind === 'params' ? 15 : 10)
-              + (action.source === 'vtube' ? 2 : 0);
-            return score(b) - score(a);
-          })
+      ? allowedLive2DCallActions(selectedChar.videoAvatar)
           .map(action => ({ id: action.id, name: action.name, kind: action.kind, tags: action.tags }))
       : selectedChar?.videoAvatar?.format === 'vrm'
         ? vrmExpressionsRef.current.map(name => ({ id: name, name: `自定义表情·${name}`, kind: 'expression' as const }))
@@ -1734,12 +1610,8 @@ const CallApp: React.FC = () => {
   );
 
   const resolvePerformanceDirectorApi = (character: CharacterProfile) => {
-    // 与情绪 Buff 完全复用同一套 API 选择规则：角色单独配了就用副 API，
-    // 没有单独配置则回退主 API。
-    const configuredEmotionApi = character.emotionConfig?.api;
-    return configuredEmotionApi?.baseUrl
-      ? configuredEmotionApi
-      : { baseUrl: apiConfig.baseUrl, apiKey: apiConfig.apiKey, model: apiConfig.model };
+    // 与情绪 Buff 复用同一套全局副 API 选择与回退规则（支持预设 ID 实时联动与 Anthropic 原生接口）。
+    return resolveAuxiliaryApi(apiConfig.emotionApi, apiConfig, apiPresets);
   };
 
   const buildLocalPerformancePersona = (character: CharacterProfile): string => {
@@ -1770,6 +1642,7 @@ const CallApp: React.FC = () => {
     performancePersonaAttemptedRef.current.add(character.id);
 
     const task = (async (): Promise<string | null> => {
+
       try {
         const directorApi = resolvePerformanceDirectorApi(character);
         const baseUrl = directorApi.baseUrl?.replace(/\/+$/, '');
@@ -1785,11 +1658,12 @@ const CallApp: React.FC = () => {
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${directorApi.apiKey || 'sk-none'}` },
           body: JSON.stringify({
             model: directorApi.model,
-            messages: ContextBuilder.buildCharacterRequest(characterContextInput, [{ role: 'user', content: prompt }]),
+            messages: (await ContextBuilder.buildCharacterRequest({ ...characterContextInput, scene: 'offline.call' }, [{ role: 'user', content: prompt }])),
             temperature: 0.25,
             max_tokens: AVATAR_PERFORMANCE_PERSONA_MAX_TOKENS,
             stream: false,
           }),
+          __sullyFixedOutputLimit: true,
         }, 1, 30_000, {
           appName: '电话',
           charId: character.id,
@@ -1819,9 +1693,9 @@ const CallApp: React.FC = () => {
   // 返回前已经完成，因此首次导演请求也不需要再串行多等一整轮。
   useEffect(() => {
     if (viewMode !== 'in-call' || callMode !== 'video') return;
-    if (!selectedChar || selectedChar.videoCallPerformanceQuality !== 'high') return;
+    if (!selectedChar || roleCamera.view !== 'model' || selectedChar.videoCallPerformanceQuality !== 'high') return;
     void ensureVideoPerformancePersona(selectedChar);
-  }, [viewMode, callMode, selectedChar?.id, selectedChar?.videoCallPerformanceQuality]);
+  }, [viewMode, callMode, selectedChar?.id, selectedChar?.videoCallPerformanceQuality, roleCamera.view]);
 
   const requestHighQualityPerformance = async (
     replyText: string,
@@ -1869,6 +1743,7 @@ ${sentencePlan}`;
         max_tokens: AVATAR_PERFORMANCE_REHEARSAL_MAX_TOKENS,
         stream: false,
       }),
+      __sullyFixedOutputLimit: true,
     }, 1, 30_000, {
       appName: '电话',
       charId: selectedChar.id,
@@ -1894,116 +1769,170 @@ ${sentencePlan}`;
     includeUserCameraContext = false,
     userCameraSnapshotForTurn?: string,
   ): Promise<ParsedCallReply> => {
-    const baseUrl = apiConfig.baseUrl?.replace(/\/+$/, '');
-    if (!baseUrl) throw new Error('请先在设置里配置聊天 API URL');
-    const userName = userProfile?.name?.trim() || '用户';
-    if (selectedChar) {
-      const callMsgs = await loadCharacterContextMessages(selectedChar);
-      await injectMemoryPalace(selectedChar, callMsgs);
-    }
-    const touchContext = selectedChar
-      ? buildPendingAvatarTouchContext(pendingTouches, selectedChar.name, userName)
-      : '';
-    const messages = await buildHistoryMessages(input, skipDbId, touchContext);
-    const thinkingPrompt = selectedChar?.showThinkingChain
-      ? [
-          buildThinkingChainPrompt(selectedChar.name, userName),
-          selectedChar.thinkingChainCustomPrompt?.trim()
-            ? `【用户追加的 THINKING 要求】\n${selectedChar.thinkingChainCustomPrompt.trim()}`
-            : '',
-        ].filter(Boolean).join('\n\n')
-      : '';
-    // 模型专属动作白名单：Live2D 用用户授权的 actions；VRM 用加载时枚举出的
-    // 自定义表情（星星眼/黑脸这类，预设之外的全部可用）。
-    const allowedModelActions = getAllowedModelActions();
-    const highQualityPerformance = callMode === 'video'
-      && selectedChar?.videoCallPerformanceQuality === 'high';
-    const userCameraEmotionContext = includeUserCameraContext
-      && callMode === 'video'
-      && userCameraMode === 'emotion'
-      ? await captureUserCameraEmotionContext()
-      : '';
-    const userCameraSnapshot = includeUserCameraContext
-      && callMode === 'video'
-      && userCameraMode === 'snapshot'
-      ? (userCameraSnapshotForTurn ?? captureUserCameraSnapshotContext())
-      : '';
-    if (includeUserCameraContext && callMode === 'video' && userCameraMode === 'snapshot' && !userCameraSnapshot && userCameraSnapshotForTurn === undefined) {
-      addToast('摄像头画面还没准备好，本轮已只发送文字', 'info');
-    }
-    const snapshotHistory = prepareUserCameraSnapshot(messages, userCameraSnapshot);
-    const characterContext = selectedChar ? ContextBuilder.buildCharacterContext({
-      char: selectedChar, user: userProfile, history: snapshotHistory.messages,
-      timeOptions: { conversational: true },
-      instructions: core => buildCallPrompt(userName, selectedChar.name, core, voiceLang || undefined, callMode, resolveCharTimeZone(selectedChar)),
-    }) : null;
-    const baseCallPrompt = characterContext?.coreContext
-      ?? buildCallPrompt(userName, undefined, undefined, voiceLang || undefined, callMode);
-    const baseSystemPrompt = [
-      baseCallPrompt,
-      callMode === 'video' && !highQualityPerformance ? buildAvatarPerformancePrompt(allowedModelActions) : '',
-      userCameraEmotionContext,
-      thinkingPrompt,
-    ].filter(Boolean).join('\n\n');
-    const systemPrompt = [baseSystemPrompt, userCameraSnapshot ? USER_CAMERA_SNAPSHOT_SYSTEM_NOTE : '']
-      .filter(Boolean)
-      .join('\n\n');
-    const requestMessages = characterContext?.history ?? snapshotHistory.messages;
-    const textOnlyMessages = snapshotHistory.restoreTextMessages(requestMessages);
-    const sendChatRequest = (
-      nextMessages: any[],
-      nextSystemPrompt: string,
-      maxRetries: number,
-      purpose: string,
-    ) => safeFetchJson(`${baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiConfig.apiKey || 'sk-none'}` },
-      body: JSON.stringify({
-        model: apiConfig.model,
-        messages: [{ role: 'system', content: nextSystemPrompt }, ...nextMessages],
-        temperature: 0.85,
-        // max_tokens 是 Claude 原生 API 的必填字段；缺了它，OpenAI→Claude 中转会被
-        // 上游打回，包成 502 / bad_response_status_code。与私聊 (useChatAI.ts) 对齐。
-        max_tokens: 8000,
-        stream: false,
-      }),
-    }, maxRetries, 0, { appName: '电话', charId: selectedChar?.id, charName: selectedChar?.name, purpose });
-    let chatData: any;
+    callTextAbortRef.current?.abort();
+    const textAbort = new AbortController();
+    callTextAbortRef.current = textAbort;
+    let liveSpeech: ReturnType<typeof streamingVoice.sequence> | null = null;
     try {
-      // Do not repeat a rejected base64 frame three times. Text-only calls keep
-      // the normal transient-error retries; snapshot calls first try vision once.
-      chatData = await sendChatRequest(
-        requestMessages,
-        systemPrompt,
-        userCameraSnapshot ? 0 : 2,
-        userCameraSnapshot ? '视频通话·用户快照' : '语音通话',
-      );
-    } catch (error) {
-      if (!userCameraSnapshot || !isVisionInputUnsupportedError(error)) throw error;
-      console.warn('[camera-snapshot] provider rejected vision input; retrying text-only:', error);
-      addToast('当前模型不支持图片；本轮已自动改为只发文字', 'info');
-      chatData = await sendChatRequest(textOnlyMessages, baseSystemPrompt, 2, '视频通话·快照降级为文字');
-    }
-    const parsed = parseCallAssistantMessage(
-      chatData?.choices?.[0]?.message,
-      !!selectedChar?.showThinkingChain,
-    );
-    if (!parsed.text.trim()) throw new Error('文本接口返回为空，或只返回了思考内容');
-    const preparedForAudio = prepareCallAssistantReply(parsed);
-    prefetchCallAudio(preparedForAudio.text, preparedForAudio.speechEmotion);
-    if (highQualityPerformance) {
-      try {
-        const cues = await requestHighQualityPerformance(parsed.text, allowedModelActions);
-        if (cues?.length) {
-          return { ...parsed, performance: cues[0].direction, performanceCues: cues };
-        }
-        console.warn('[call] high-quality performance returned no usable cues; using local fallback');
-      } catch (error: any) {
-        // 动作导演不能拖垮通话正文；超时、额度或格式问题都退回本地文本推断。
-        console.warn('[call] high-quality performance failed; using local fallback:', error?.message || error);
+      const dialogueApi = resolveDialogueApi(apiConfig, selectedChar);
+      const baseUrl = dialogueApi.baseUrl?.replace(/\/+$/, '');
+      if (!baseUrl) throw new Error('请先在设置里配置聊天 API URL');
+      const userName = userProfile?.name?.trim() || '用户';
+      if (selectedChar) {
+        const callMsgs = await loadCharacterContextMessages(selectedChar);
+        await injectMemoryPalace(selectedChar, callMsgs);
       }
+      const touchContext = selectedChar
+        ? buildPendingAvatarTouchContext(pendingTouches, selectedChar.name, userName)
+        : '';
+      const messages = await buildHistoryMessages(input, skipDbId, touchContext);
+      const thinkingPrompt = selectedChar
+        ? buildThinkingChainPrompt(selectedChar.name, userName, getThinkingChainSettings(selectedChar, userProfile), '【用户追加的 THINKING 要求】')
+        : '';
+      // 模型专属动作白名单：Live2D 用用户授权的 actions；VRM 用加载时枚举出的
+      // 自定义表情（星星眼/黑脸这类，预设之外的全部可用）。
+      const allowedModelActions = getAllowedModelActions();
+      const highQualityPerformance = callMode === 'video' && roleCamera.view === 'model'
+        && selectedChar?.videoCallPerformanceQuality === 'high';
+      const userCameraEmotionContext = includeUserCameraContext
+        && callMode === 'video'
+        && userCameraMode === 'emotion'
+        ? await captureUserCameraEmotionContext()
+        : '';
+      const userCameraSnapshot = includeUserCameraContext
+        && callMode === 'video'
+        && userCameraMode === 'snapshot'
+        ? (userCameraSnapshotForTurn ?? captureUserCameraSnapshotContext())
+        : '';
+      if (includeUserCameraContext && callMode === 'video' && userCameraMode === 'snapshot' && !userCameraSnapshot && userCameraSnapshotForTurn === undefined) {
+        addToast('摄像头画面还没准备好，本轮已只发送文字', 'info');
+      }
+      const snapshotHistory = prepareUserCameraSnapshot(messages, userCameraSnapshot);
+      const characterContext = selectedChar ? (await ContextBuilder.buildCharacterContext({
+        scene: 'offline.call',
+        char: selectedChar, user: userProfile, history: snapshotHistory.messages,
+        // 通话隔着手机，跟私聊一样带「对方那边几点」。
+        timeOptions: { conversational: true, includeUserLocation: true, includeUserClock: true },
+        instructions: core => buildCallPrompt(userName, selectedChar.name, core, voiceLang || undefined, callMode, resolveCharTimeZone(selectedChar)),
+      })) : null;
+      const baseCallPrompt = characterContext?.coreContext
+        ?? buildCallPrompt(userName, undefined, undefined, voiceLang || undefined, callMode);
+      const baseSystemPrompt = [
+        baseCallPrompt,
+        callMode === 'video' && !highQualityPerformance
+          ? (roleCamera.view === 'model' ? buildAvatarPerformancePrompt(allowedModelActions) : roleCameraReplyFormat(roleCamera.view, selectedChar)) : '',
+        userCameraEmotionContext,
+        thinkingPrompt,
+      ].filter(Boolean).join('\n\n');
+      const systemPrompt = [baseSystemPrompt, userCameraSnapshot ? USER_CAMERA_SNAPSHOT_SYSTEM_NOTE : '']
+        .filter(Boolean)
+        .join('\n\n');
+      const requestMessages = characterContext?.history ?? snapshotHistory.messages;
+      const textOnlyMessages = snapshotHistory.restoreTextMessages(requestMessages);
+      liveSpeech = selectedChar && !highQualityPerformance && activeTtsProvider === 'elevenlabs' && incrementalVoice && callPreferences.voiceAutoPlay && canSpeakVoice()
+        ? streamingVoice.sequence('call', selectedChar, apiConfig, { languageBoost: voiceLang || undefined }) : null;
+      const sentenceStream = liveSpeech ? new IncrementalCallSpeech(text => liveSpeech!.append(text), !!voiceLang) : null;
+      let speechError: Error | null = null;
+      let receivedTextDelta = false;
+      let lastLiveDirection = '';
+      const sendChatRequest = (
+        nextMessages: any[],
+        nextSystemPrompt: string,
+        maxRetries: number,
+        purpose: string,
+      ) => safeFetchJson(`${baseUrl}/chat/completions`, {
+        method: 'POST',
+        signal: textAbort.signal,
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${dialogueApi.apiKey || 'sk-none'}` },
+        body: JSON.stringify({
+          model: dialogueApi.model,
+          messages: [{ role: 'system', content: nextSystemPrompt }, ...nextMessages],
+          temperature: dialogueApi.temperature ?? 0.85,
+          // max_tokens 是 Claude 原生 API 的必填字段；缺了它，OpenAI→Claude 中转会被
+          // 上游打回，包成 502 / bad_response_status_code。与私聊 (useChatAI.ts) 对齐。
+          max_tokens: 8000,
+          stream: liveSpeech ? true : dialogueApi.stream ?? false,
+        }),
+        __sullyFixedOutputLimit: true,
+      }, maxRetries, 0, { appName: '电话', charId: selectedChar?.id, charName: selectedChar?.name, purpose }, sentenceStream ? {
+        onDelta: (_delta, fullText) => {
+          receivedTextDelta = true;
+          if (textAbort.signal.aborted || speechError) return;
+          try {
+            sentenceStream.update(fullText);
+            const partial = parseCallAssistantMessage({ content: fullText }, false);
+            const direction = partial.performanceCues?.at(-1)?.direction || partial.performance;
+            const signature = direction ? JSON.stringify(direction) : '';
+            if (callMode === 'video' && (roleCamera.view === 'model' || roleCamera.view === 'date') && direction && signature !== lastLiveDirection) {
+              lastLiveDirection = signature;
+              applyPerformanceDirection(direction);
+            }
+          }
+          catch (error) { speechError = error as Error; streamingVoice.stop(); }
+        },
+      } : undefined);
+      let chatData: any;
+      try {
+        // safeFetchJson never retries billable chat completions automatically.
+        // An explicitly rejected vision input may make one text-only attempt below.
+        chatData = await sendChatRequest(
+          requestMessages,
+          systemPrompt,
+          userCameraSnapshot ? 0 : 2,
+          userCameraSnapshot ? '视频通话·用户快照' : '语音通话',
+        );
+      } catch (error) {
+        if (!userCameraSnapshot || !isVisionInputUnsupportedError(error)) throw error;
+        console.warn('[camera-snapshot] provider rejected vision input; retrying text-only:', error);
+        addToast('当前模型不支持图片；本轮已自动改为只发文字', 'info');
+        chatData = await sendChatRequest(textOnlyMessages, baseSystemPrompt, 2, '视频通话·快照降级为文字');
+      }
+      if (liveSpeech && !chatData?.choices?.[0]?.message?.content) throw new Error('文字接口未返回可朗读的正文');
+      const parsed = parseCallAssistantMessage(
+        chatData?.choices?.[0]?.message,
+        !!selectedChar?.showThinkingChain,
+      );
+      if (textAbort.signal.aborted) throw new DOMException('通话已停止', 'AbortError');
+      if (liveSpeech && !receivedTextDelta) addToast('文字接口未返回流式内容，本轮在台词写完后开始播放', 'info');
+      if (!parsed.text.trim()) throw new Error('文本接口返回为空，或只返回了思考内容');
+      // 通话台词照常朗读，话说到一半被截断就提示一句。
+      if (isTruncatedCompletionAtOutputLimit(chatData)) addToast(outputLimitTruncatedNote(), 'info');
+      const preparedForAudio = prepareCallAssistantReply(parsed);
+      if (liveSpeech && sentenceStream) {
+        try { if (speechError) throw speechError; sentenceStream.finish(parsed.text); liveSpeech.finish(); }
+        catch (error) { speechError = error as Error; streamingVoice.stop(); }
+        const audioPromise = liveSpeech.result.then(recording => {
+          if (speechError) throw speechError;
+          const url = URL.createObjectURL(recording.blob);
+          trackBlobUrl(url); streamedCallAudio.current.set(url, recording); streamedAutoPlayed.current.add(url);
+          return { url, traceIds: [] as string[] };
+        });
+        void audioPromise.catch(() => {});
+        prefetchedCallAudioRef.current.set(callAudioPrefetchKey(preparedForAudio.text, preparedForAudio.speechEmotion), audioPromise);
+      } else prefetchCallAudio(preparedForAudio.text, preparedForAudio.speechEmotion);
+      if (!liveSpeech && parsed.performanceCues?.length) pendingCueScheduleRef.current = { cues: parsed.performanceCues, fallbackMs: estimateSpeechMs(parsed.text) };
+      if (highQualityPerformance) {
+        try {
+          const cues = await requestHighQualityPerformance(parsed.text, allowedModelActions);
+          if (textAbort.signal.aborted) throw new DOMException('通话已停止', 'AbortError');
+          if (cues?.length) {
+            pendingCueScheduleRef.current = { cues, fallbackMs: estimateSpeechMs(parsed.text) };
+            return { ...parsed, performance: cues[0].direction, performanceCues: cues };
+          }
+          console.warn('[call] high-quality performance returned no usable cues; using local fallback');
+        } catch (error: any) {
+          // 动作导演不能拖垮通话正文；超时、额度或格式问题都退回本地文本推断。
+          console.warn('[call] high-quality performance failed; using local fallback:', error?.message || error);
+        }
+      }
+      if (textAbort.signal.aborted) throw new DOMException('通话已停止', 'AbortError');
+      return parsed;
+    } catch (error) {
+      if (liveSpeech && callTextAbortRef.current === textAbort) streamingVoice.stop();
+      throw error;
+    } finally {
+      if (callTextAbortRef.current === textAbort) callTextAbortRef.current = null;
     }
-    return parsed;
   };
   // ── 演出时间轴调度：多条 [[AVATAR:]] 指令按语音播放进度依次生效 ──
   const performanceCueTimersRef = useRef<number[]>([]);
@@ -2099,6 +2028,7 @@ ${sentencePlan}`;
 
   useEffect(() => {
     if (audioRef.current) audioRef.current.muted = !isSpeakerOn;
+    streamingVoice.setMuted(!isSpeakerOn);
   }, [isSpeakerOn]);
 
   const startCallAudioElement = (audio: HTMLAudioElement, forceAudible = false): Promise<void> => {
@@ -2128,6 +2058,22 @@ ${sentencePlan}`;
       if (callMode === 'video') playSilentAvatarSpeech('', cues, estimatedDurationMs);
       return;
     }
+    if (streamedAutoPlayed.current.delete(targetUrl)) {
+      setCallState(previous => ['idle', 'ended'].includes(previous) ? previous : 'listening');
+      return;
+    }
+    const recording = streamedCallAudio.current.get(targetUrl);
+    if (recording) {
+      audioRef.current.pause();
+      if (forceAudible) streamingVoice.setMuted(false);
+      pendingCueScheduleRef.current = cues?.length ? { cues, fallbackMs: recording.duration * 1000 } : null;
+      void streamingVoice.replay('call', recording).catch(error => {
+        if (error?.name !== 'AbortError') addToast(voicePlaybackErrorMessage(error, '重播语音'), 'info');
+      });
+      return;
+    }
+    streamingVoice.stop();
+    getAudioFeed().useStreamAnalyser(null);
     clearSilentSpeechTimer();
     if (audioUrl !== targetUrl) setAudioUrl(targetUrl);
     // 时间轴在 onPlay 时用真实音频时长调度；拿不到时长再用估计值。
@@ -2150,7 +2096,7 @@ ${sentencePlan}`;
     });
     setCallState('speaking');
   };
-  const ensureCallBubbleAudio = async (bubble: CallBubble, forceRegenerate = false): Promise<string | null> => {
+  const ensureCallBubbleAudio = async (bubble: CallBubble, forceRegenerate = false, playStream = false): Promise<string | null> => {
     if (bubble.role !== 'assistant' || generatingAudioBubbleId) return null;
     if (bubble.audioUrl && !forceRegenerate) return bubble.audioUrl;
     if (!hasConfiguredVoice()) {
@@ -2164,6 +2110,7 @@ ${sentencePlan}`;
       const { url, traceIds } = await takeOrSynthesizeCallAudio(
         bubble.text,
         voiceTag.emotion || bubble.performance?.emotion,
+        playStream,
       );
       if (!url) throw new Error('未获得可播放音频');
       trackBlobUrl(url);
@@ -2196,7 +2143,7 @@ ${sentencePlan}`;
     // after this point when automatic voice is disabled.
     if (isAudioPlaying) pauseAudio();
     primeCallAudioFromGesture(true);
-    const url = await ensureCallBubbleAudio(bubble);
+    const url = await ensureCallBubbleAudio(bubble, false, true);
     if (!url) return;
     if (!isSpeakerOn) setIsSpeakerOn(true);
     playAudio(url, bubble.performanceTimeline, estimateSpeechMs(bubble.text), true);
@@ -2261,13 +2208,19 @@ ${sentencePlan}`;
     }
   };
   const resumeAudio = () => {
+    if (streamedCallAudio.current.has(audioUrl)) { playAudio(audioUrl); return; }
     if (!audioRef.current || !audioUrl) return;
     startCallAudioElement(audioRef.current).catch(() => addToast('继续播放失败，请点击重播', 'error'));
   };
   const pauseAudio = () => {
+    streamingVoice.stop();
+    clearPerformanceCueTimers();
+    getAudioFeed().useStreamAnalyser(null);
+    getAudioFeed().setActive(false);
+    setIsAudioPlaying(false);
     if (!audioRef.current) return;
     audioRef.current.pause();
-    setCallState('listening');
+    setCallState(previous => callTextAbortRef.current ? previous : 'listening');
   };
 
   useEffect(() => {
@@ -2296,7 +2249,7 @@ ${sentencePlan}`;
         setCallState('connecting');
         const greetingReply = prepareCallAssistantReply(
           await requestAssistantReply('（电话刚接通。你先开口——像平时接到这个人电话一样自然地说第一句话。不要解释规则，就是最自然的那个“喂”“诶”或者符合你性格的开场。）'),
-          callMode === 'video' && selectedChar?.videoCallPerformanceQuality !== 'high',
+          callMode === 'video' && roleCamera.view === 'model' && selectedChar?.videoCallPerformanceQuality !== 'high',
         );
         const greetingText = greetingReply.text;
         setAvatarEmotion(greetingReply.performance.emotion);
@@ -2353,6 +2306,7 @@ ${sentencePlan}`;
           }
         }
       } catch (error: any) {
+        if (error?.name === 'AbortError') return;
         setCallState('error');
         setErrorMessage(error?.message || '开场白生成失败');
       }
@@ -2577,7 +2531,7 @@ ${sentencePlan}`;
       setCallState('thinking');
       const reply = prepareCallAssistantReply(
         await requestAssistantReply(input, userDbId, pendingTouchesForTurn, true, userCameraSnapshotForTurn),
-        callMode === 'video' && selectedChar?.videoCallPerformanceQuality !== 'high',
+        callMode === 'video' && roleCamera.view === 'model' && selectedChar?.videoCallPerformanceQuality !== 'high',
       );
       if (pendingTouchesForTurn.length) {
         const remainingTouches = consumePendingAvatarTouches(
@@ -2595,9 +2549,11 @@ ${sentencePlan}`;
       setAvatarEmotion(reply.performance.emotion);
       setAvatarPerformance(reply.performance);
     } catch (err: any) {
+      if (err?.name === 'AbortError') return;
       setErrorMessage(err?.message || '文本回复失败');
       setCallState('error');
-      return addToast(`文本回复失败：${err?.message || '未知错误'}`, 'error');
+      // 界面上的错误行留完整说明，提示条只放一句
+      return addToast(isOutputLimitError(err) ? outputLimitShortMessage(err.fixedLimit) : `文本回复失败：${err?.message || '未知错误'}`, 'error');
     }
     const assistantBubbleId = `${Date.now()}-a`;
     const assistantBubble: CallBubble = {
@@ -2661,6 +2617,7 @@ ${sentencePlan}`;
       }
       setCallState('listening');
     } catch (e: any) {
+      if (e?.name === 'AbortError') return;
       setErrorMessage(e?.message || '语音生成失败');
       if (callMode === 'video') playSilentAvatarSpeech(assistantText, turnPerformanceCues);
       else setCallState('listening');
@@ -2725,13 +2682,20 @@ ${sentencePlan}`;
     if (idx <= 0) return;
     const prevUser = bubbles[idx - 1];
     if (!prevUser || prevUser.role !== 'user') return;
+    const confirmed = await requestConfirm({
+      title: '换个说法？',
+      message: '将重新生成这句回复，并覆盖当前的台词和语音。',
+      confirmText: '重新生成',
+      variant: 'warning',
+    });
+    if (!confirmed) return;
     try {
       setRerollingBubbleId(bubble.id);
       setCallState('thinking');
       trackEvent('重掷角色的通话台词');
       const rerollReply = prepareCallAssistantReply(
         await requestAssistantReply(prevUser.text, bubble.dbId),
-        callMode === 'video' && selectedChar?.videoCallPerformanceQuality !== 'high',
+        callMode === 'video' && roleCamera.view === 'model' && selectedChar?.videoCallPerformanceQuality !== 'high',
       );
       const rerolled = rerollReply.text;
       setAvatarEmotion(rerollReply.performance.emotion);
@@ -2784,8 +2748,9 @@ ${sentencePlan}`;
         setCallState('listening');
       }
     } catch (e: any) {
+      if (e?.name === 'AbortError') return;
       setCallState('error');
-      addToast(`重 roll 失败：${e?.message || '未知错误'}`, 'error');
+      addToast(isOutputLimitError(e) ? outputLimitShortMessage(e.fixedLimit) : `重 roll 失败：${e?.message || '未知错误'}`, 'error');
     } finally {
       setRerollingBubbleId(null);
     }
@@ -2804,7 +2769,7 @@ ${sentencePlan}`;
         await requestAssistantReply(
           '（电话里安静了好一会儿，对方一直没说话。你不是客服，不用干等——像真实通话里那样自然地开口：可以随口说说你这边正在做的事、把刚才的话题往下接一点，或者问问ta是不是在忙。一两句就好，别重复上一句。）',
         ),
-        callMode === 'video' && selectedChar?.videoCallPerformanceQuality !== 'high',
+        callMode === 'video' && roleCamera.view === 'model' && selectedChar?.videoCallPerformanceQuality !== 'high',
       );
       const nudgeTs = Date.now();
       const nudgeBubble: CallBubble = {
@@ -2944,24 +2909,7 @@ ${sentencePlan}`;
     addToast('视频背景已更新', 'success');
   };
 
-  const avatarImportOverlay = avatarImportStatus ? (
-    <div className="sully-stage-dark absolute inset-0 z-[120] flex items-center justify-center bg-[#07050c]/88 px-8 text-center backdrop-blur-xl">
-      <div className="max-w-[20rem]">
-        <span className="mx-auto mb-4 block h-9 w-9 animate-spin rounded-full border-2 border-white/15 border-t-violet-300" />
-        <div className="text-sm leading-relaxed text-white/85">{avatarImportStatus}</div>
-        <div className="mt-3 text-[10px] leading-relaxed text-white/40">包含 8K 贴图的模型首次导入可能需要 10–30 秒。请保持当前页面打开，不要重复点击按钮；完成后会自动进入动作权限页面。</div>
-      </div>
-    </div>
-  ) : null;
-  const vroidBetaOverlay = pendingVRoidImport ? (
-    <VRoidBetaWarning
-      fileName={pendingVRoidImport.file.name}
-      projectFile={pendingVRoidImport.projectFile}
-      busy={vroidImportBusy}
-      onCancel={() => { if (!vroidImportBusy) setPendingVRoidImport(null); }}
-      onContinue={pendingVRoidImport.projectFile ? undefined : () => { void confirmVRoidImport(); }}
-    />
-  ) : null;
+  if (blockedCallLock) return <AppLockScreen lock={blockedCallLock} onBack={() => setBlockedCallCharId(null)} />;
   if (viewMode === 'role-select') {
     const groupChars = filterCharactersByGroup(characters, characterGroups, roleGroupId);
     const totalPages = Math.max(1, Math.ceil(groupChars.length / ROLES_PER_PAGE));
@@ -2970,15 +2918,8 @@ ${sentencePlan}`;
     return (
       <div className={`relative h-full w-full bg-gradient-to-b text-white flex flex-col overflow-hidden ${lightTheme ? 'sully-call-light from-[#f5f2fd] via-[#eef0f8] to-[#e9ecf5]' : 'from-[#140d28] via-[#0a0613] to-[#05030c]'}`}>
         {lightTheme && <style>{CALL_LIGHT_THEME_CSS}</style>}
-        {avatarImportOverlay}
+        {avatarImportOverlay}{avatarConfirmDialog}
         {vroidBetaOverlay}
-        {showCallUpdateAnnouncement && (
-          <CallUpdateAnnouncement
-            accentColor={accentColor}
-            onDismiss={dismissCallUpdateAnnouncement}
-            onOpenSettings={openCallPreferencesPanel}
-          />
-        )}
         {showCallSetupGuide && (
           <CallSetupGuide
             step={callSetupGuideStep}
@@ -3011,7 +2952,19 @@ ${sentencePlan}`;
         )}
         {showCallPreferences && (
           <CallPreferencesSheet
+            incrementalVoice={activeTtsProvider === 'elevenlabs' ? incrementalVoice : undefined}
+            onIncrementalChange={activeTtsProvider === 'elevenlabs' ? setIncrementalVoice : undefined}
             preferences={callPreferences}
+            apiConfig={apiConfig}
+            onSttProviderChange={provider => {
+              if (!isSttProviderConfigured(provider, apiConfig)) {
+                const opt = STT_PROVIDER_OPTIONS.find(o => o.id === provider);
+                addToast(`${opt?.keyHint || '请先填写对应 Key'}（可在「设置 → 语音与写歌」配置）`, 'info');
+                return;
+              }
+              updateApiConfig({ sttProvider: provider });
+              addToast(`语音转文字已切到 ${getSttProviderLabel(provider)}`, 'success');
+            }}
             accentColor={accentColor}
             lightTheme={lightTheme}
             onChange={next => {
@@ -3032,7 +2985,7 @@ ${sentencePlan}`;
         {/* floating sparkles */}
         <div className="absolute inset-0 overflow-hidden pointer-events-none">
           {CALL_SPARKLES.map((p, i) => (
-            <span key={i} className="absolute rounded-full bg-white animate-pulse"
+            <span key={i} className={`absolute rounded-full animate-pulse ${lightTheme ? 'bg-[#262239]/75' : 'bg-white'}`}
               style={{ top: p.top, left: p.left, width: p.s, height: p.s, opacity: 0.5, animationDelay: `${i * 0.4}s`, boxShadow: `0 0 6px ${accentColor}` }} />
           ))}
         </div>
@@ -3046,8 +2999,9 @@ ${sentencePlan}`;
 
         <div
           className="relative z-10 flex h-full min-h-0 flex-col overflow-hidden px-5"
+          data-statusbar-tone={lightTheme ? undefined : 'light'}
           style={{
-            paddingTop: 'max(2.5rem, var(--safe-top))',
+            paddingTop: 'max(2.5rem, var(--chrome-top))',
             paddingBottom: 'max(1.25rem, var(--safe-bottom, 0px))',
           }}
         >
@@ -3071,20 +3025,20 @@ ${sentencePlan}`;
               const selected = selectedCharId === char.id;
               return (
                 <button key={char.id} onClick={() => setSelectedCharId(char.id)}
-                  className="relative w-full rounded-3xl px-4 py-3.5 text-left border backdrop-blur-md transition active:scale-[0.99]"
+                  className={`relative w-full rounded-3xl px-4 py-3.5 text-left border backdrop-blur-md transition active:scale-[0.99] ${selected ? '' : 'border-white/10 bg-white/[0.04]'}`}
                   style={selected
                     ? { borderColor: accentColor, background: `${accentColor}22`, boxShadow: `0 0 18px ${accentColor}55, inset 0 0 18px ${accentColor}1f` }
-                    : { borderColor: 'rgba(255,255,255,0.10)', background: 'rgba(255,255,255,0.04)' }}>
+                    : undefined}>
                   <div className="flex items-center gap-3.5">
-                    <div className="w-12 h-12 rounded-full overflow-hidden border flex items-center justify-center font-semibold shrink-0"
-                      style={{ borderColor: selected ? accentColor : 'rgba(255,255,255,0.25)', backgroundColor: `${accentColor}40` }}>
+                    <div className={`w-12 h-12 rounded-full overflow-hidden border flex items-center justify-center font-semibold shrink-0 ${selected ? '' : 'border-white/25'}`}
+                      style={{ ...(selected ? { borderColor: accentColor } : {}), backgroundColor: `${accentColor}40` }}>
                       {char.avatar ? <TokenImg value={char.avatar} alt={char.name} className="w-full h-full object-cover" /> : (char.name?.[0] || '角')}
                     </div>
                     <div className="min-w-0 flex-1">
                       <div className="font-semibold text-[15px] truncate" style={selected ? { color: accentColor } : undefined}>{char.name}</div>
-                      <div className="text-xs text-white/45 mt-0.5 truncate">{char.description || '点击编辑设定...'}</div>
+                      <div className="text-xs text-white/45 mt-0.5 truncate">{char.description || '暂无描述'}</div>
                     </div>
-                    <span className="text-base shrink-0" style={{ color: selected ? accentColor : 'rgba(255,255,255,0.25)' }}>✦</span>
+                    <span className={`text-base shrink-0 ${selected ? '' : 'text-white/30'}`} style={selected ? { color: accentColor } : undefined}>✦</span>
                   </div>
                 </button>
               );
@@ -3104,7 +3058,7 @@ ${sentencePlan}`;
               <div className="flex items-center gap-1.5">
                 {Array.from({ length: totalPages }).map((_, i) => (
                   <button key={i} onClick={() => setRolePage(i)} aria-label={`第${i + 1}页`}
-                    className="rounded-full transition-all" style={{ width: i === page ? 16 : 6, height: 6, background: i === page ? accentColor : 'rgba(255,255,255,0.25)' }} />
+                    className={`rounded-full transition-all ${i === page ? '' : 'bg-white/25'}`} style={{ width: i === page ? 16 : 6, height: 6, ...(i === page ? { background: accentColor } : {}) }} />
                 ))}
               </div>
               <button disabled={page >= totalPages - 1} onClick={() => setRolePage(p => Math.min(totalPages - 1, p + 1))}
@@ -3146,6 +3100,11 @@ ${sentencePlan}`;
                   </span>
                   <span className="text-xs text-white/30">{hasSelectedVideoVisual ? '设置' : '引导'}</span>
                 </button>
+                <div className="flex items-center justify-between gap-2 px-2 text-xs text-white/80 [color-scheme:dark]">
+                  <button type="button" aria-pressed={roleCamera.enabled} onClick={roleCamera.toggle}>角色镜头 · {roleCamera.enabled ? '已开启' : '已关闭'}</button>
+                  <RoleCameraSelect char={selectedChar} camera={roleCamera}/>
+                </div>
+                <RolePlacementSettings key={selectedChar?.id} control={placement}/>
                 <details className="group rounded-2xl border border-white/10 bg-black/15 p-2" data-testid="video-call-advanced-settings">
                   <summary className="flex cursor-pointer list-none items-center justify-between rounded-xl px-2 py-1.5 text-[10px] text-white/42">
                     <span>模型画质、导入与动作排练</span>
@@ -3212,7 +3171,7 @@ ${sentencePlan}`;
                       <div className="text-[10px] tracking-[0.14em] text-white/40">动作排练</div>
                       <div className="mt-0.5 text-[9px] text-white/25">每个角色单独保存</div>
                     </div>
-                    <span className="text-[9px]" style={{ color: selectedChar?.videoCallPerformanceQuality === 'high' ? accentColor : 'rgba(255,255,255,.32)' }}>
+                    <span className={`text-[9px] ${selectedChar?.videoCallPerformanceQuality === 'high' ? '' : 'text-white/30'}`} style={selectedChar?.videoCallPerformanceQuality === 'high' ? { color: accentColor } : undefined}>
                       {selectedChar?.videoCallPerformanceQuality === 'high' ? 'DIRECTOR' : 'BASIC'}
                     </span>
                   </div>
@@ -3235,10 +3194,10 @@ ${sentencePlan}`;
                               'success',
                             );
                           }}
-                          className="rounded-xl border px-2 py-2 text-left transition active:scale-[0.98]"
+                          className={`rounded-xl border px-2 py-2 text-left transition active:scale-[0.98] ${active ? '' : 'border-white/8 bg-white/[0.025]'}`}
                           style={active
                             ? { borderColor: `${accentColor}88`, background: `${accentColor}1f`, boxShadow: `inset 0 0 12px ${accentColor}16` }
-                            : { borderColor: 'rgba(255,255,255,.08)', background: 'rgba(255,255,255,.025)' }}
+                            : undefined}
                         >
                           <span className="block text-[11px] font-medium text-white/80">{option.label}</span>
                           <span className="mt-0.5 block text-[8px] text-white/30">{option.detail}</span>
@@ -3286,6 +3245,11 @@ ${sentencePlan}`;
         {showLive2DSettings && selectedChar?.videoAvatar?.format === 'live2d' && (
           <div className="sully-stage-dark" style={{ display: 'contents' }}>
             <Live2DActionSettings
+              key={selectedChar.id + ':' + selectedChar.videoAvatar.assetId}
+              characterId={selectedChar.id}
+              apiConfig={apiConfig}
+              onSaveAction={action => saveLive2DAction(selectedChar.id, selectedChar.videoAvatar!.assetId, action)}
+              rolePlacement={placement}
               config={selectedChar.videoAvatar}
               characterName={selectedChar.name}
               accentColor={accentColor}
@@ -3300,15 +3264,16 @@ ${sentencePlan}`;
             />
           </div>
         )}
+        {confirmDialog}
       </div>
     );
   }
   if (viewMode === 'history') {
     return (
-      <div className={`h-full w-full bg-gradient-to-b text-white px-5 pb-6 flex flex-col ${lightTheme ? 'sully-call-light from-[#f5f2fd] via-[#eef0f8] to-[#eef0f8]' : 'from-[#140d28] via-[#0a0613] to-[#0a0613]'}`} style={{ paddingTop: 'max(2.5rem, var(--safe-top))' }}>
+      <div data-statusbar-tone={lightTheme ? undefined : 'light'} className={`h-full w-full bg-gradient-to-b text-white px-5 pb-6 flex flex-col ${lightTheme ? 'sully-call-light from-[#f5f2fd] via-[#eef0f8] to-[#eef0f8]' : 'from-[#140d28] via-[#0a0613] to-[#0a0613]'}`} style={{ paddingTop: 'max(2.5rem, var(--chrome-top))' }}>
         {lightTheme && <style>{CALL_LIGHT_THEME_CSS}</style>}
         <div className="flex items-center justify-between">
-          <button onClick={() => setViewMode('role-select')} className="text-sm text-white/45">← 返回</button>
+          <BackButton onClick={() => setViewMode('role-select')} className="text-white/60" />
           <h1 className="text-lg font-medium">通话记录</h1>
           <button onClick={() => setViewMode('role-select')} className="text-sm font-medium" style={{ color: accentColor }}>新通话</button>
         </div>
@@ -3322,10 +3287,20 @@ ${sentencePlan}`;
           {callRecords.map(record => {
             const turnCount = record.transcript.filter(t => t.role === 'user').length;
             const keepsake = summarizeKeepsakeLine(record.transcript, record.characterName);
+            // 和角色列表一样优先用角色当前头像；角色删了或没设头像才退回名字首字
+            const recordAvatar = characters.find(c => c.id === record.characterId)?.avatar;
             return (
-            <button key={record.id} onClick={() => { setRecordDetailId(record.id); setViewMode('record-detail'); }} className="w-full rounded-2xl border border-white/10 bg-white/[0.04] backdrop-blur-md p-4 text-left transition hover:bg-white/[0.08]">
+            // 外层用 div 模拟按钮：里面还有「删除」按钮，button 套 button 是非法嵌套
+            <div key={record.id} role="button" tabIndex={0}
+              onClick={() => { setRecordDetailId(record.id); setViewMode('record-detail'); }}
+              onKeyDown={(e) => {
+                if (e.target !== e.currentTarget || (e.key !== 'Enter' && e.key !== ' ')) return;
+                e.preventDefault();
+                setRecordDetailId(record.id); setViewMode('record-detail');
+              }}
+              className="w-full cursor-pointer rounded-2xl border border-white/10 bg-white/[0.04] backdrop-blur-md p-4 text-left transition hover:bg-white/[0.08]">
               <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-full border border-white/20 flex items-center justify-center text-sm" style={{ backgroundColor: `${accentColor}35` }}>{record.characterName[0] || '角'}</div>
+                <div className="w-10 h-10 shrink-0 overflow-hidden rounded-full border border-white/20 flex items-center justify-center text-sm" style={{ backgroundColor: `${accentColor}35` }}>{recordAvatar ? <TokenImg value={recordAvatar} alt={record.characterName} className="w-full h-full object-cover" /> : (record.characterName[0] || '角')}</div>
                 <div className="min-w-0 flex-1">
                   <div className="font-medium text-sm">{record.characterName}</div>
                   <div className="text-xs text-white/45 mt-0.5">{record.mode === 'video' ? '视频' : record.mode === 'voice' ? '语音' : '通话'} · {formatDuration(record.durationSec)} · {turnCount}轮对话</div>
@@ -3334,7 +3309,7 @@ ${sentencePlan}`;
               </div>
               <div className="text-xs text-white/60 mt-2.5 italic leading-relaxed line-clamp-2">{keepsake}</div>
               <div className="text-[10px] text-white/30 mt-1.5">{record.createdAt}</div>
-            </button>
+            </div>
           );})}
         </div>
 
@@ -3356,10 +3331,11 @@ ${sentencePlan}`;
   }
   if (viewMode === 'record-detail' && recordDetail) {
     return (
-      <div className={`h-full w-full bg-gradient-to-b text-white px-5 pb-6 flex flex-col ${lightTheme ? 'sully-call-light from-[#f5f2fd] via-[#eef0f8] to-[#eef0f8]' : 'from-[#140d28] via-[#0a0613] to-[#0a0613]'}`} style={{ paddingTop: 'max(2.5rem, var(--safe-top))' }}>
+      <div data-statusbar-tone={lightTheme ? undefined : 'light'} className={`h-full w-full bg-gradient-to-b text-white px-5 pb-6 flex flex-col ${lightTheme ? 'sully-call-light from-[#f5f2fd] via-[#eef0f8] to-[#eef0f8]' : 'from-[#140d28] via-[#0a0613] to-[#0a0613]'}`} style={{ paddingTop: 'max(2.5rem, var(--chrome-top))' }}>
         {lightTheme && <style>{CALL_LIGHT_THEME_CSS}</style>}
+        <StreamingVoiceBar state={streamingVoice.state} onStop={pauseAudio} />
         <div className="flex items-center justify-between">
-          <button onClick={() => setViewMode('history')} className="text-sm text-white/45">← 返回</button>
+          <BackButton onClick={() => setViewMode('history')} className="text-white/60" />
           <div className="text-sm text-white/80 font-medium">{recordDetail.characterName}</div>
           <div className="text-xs text-white/35">{recordDetail.mode === 'video' ? '视频 · ' : recordDetail.mode === 'voice' ? '语音 · ' : ''}{formatDuration(recordDetail.durationSec)}</div>
         </div>
@@ -3425,7 +3401,9 @@ ${sentencePlan}`;
         </div>
         <button
           onClick={() => {
-            setSelectedCharId(recordDetail.characterId || selectedCharId);
+            const redialCharId = recordDetail.characterId || selectedCharId;
+            if (callLockFor(redialCharId)) { setBlockedCallCharId(redialCharId); return; }
+            setSelectedCharId(redialCharId);
             resetCurrentCall();
             primeCallAudioFromGesture();
             setCallStartedAt(Date.now());
@@ -3456,20 +3434,24 @@ ${sentencePlan}`;
     : displayCallState === 'thinking' ? { cn: '思考中', en: 'VOICE ANALYZING' }
     : displayCallState === 'connecting' ? { cn: '接通中', en: 'CONNECTING' }
     : displayCallState === 'error' ? { cn: '连接异常', en: 'SIGNAL ERROR' }
-    : { cn: '聆听中', en: 'LISTENING' };
+    // 「聆听中」只在真的在录音时显示；输入栏收起或没在录音时不能说在听
+    : isListening ? { cn: '聆听中', en: 'LISTENING' }
+    : isTranscribing ? { cn: '识别中', en: 'TRANSCRIBING' }
+    : { cn: '等你开口', en: 'STANDBY' };
   const latestCallBubble = bubbles[bubbles.length - 1];
   const compactVideoTranscript = callMode === 'video' && videoCallLayout === 'stage' && !videoTranscriptExpanded;
   const videoStageSize = videoCallLayout === 'stage'
     ? 'min-h-0'
     : videoCallLayout === 'mini'
-      ? 'h-[clamp(140px,26dvh,230px)] min-h-0'
-      : 'h-[clamp(170px,34dvh,300px)] min-h-0';
+      ? 'h-[clamp(140px,26cqh,230px)] min-h-0'
+      : 'h-[clamp(170px,34cqh,300px)] min-h-0';
   const callControlSize = callMode === 'video' ? 'h-10 w-10' : 'h-14 w-14';
   return (
     <div
       className={`h-full w-full relative text-white flex flex-col overflow-hidden ${lightTheme ? 'sully-call-light bg-[#eef0f7]' : 'bg-[#0a0613]'}`}
       data-avatar-touch-pending={pendingAvatarTouchCount}
       data-call-video-layout={callMode === 'video' ? videoCallLayout : undefined}
+      ref={callViewport}
     >
       {lightTheme && <style>{CALL_LIGHT_THEME_CSS}</style>}
       <style>{`
@@ -3478,10 +3460,13 @@ ${sentencePlan}`;
         @keyframes sully-camera-emotion-readout { 0% { opacity:0; transform:translate(-50%,6px) } 18%,72% { opacity:.78; transform:translate(-50%,0) } 100% { opacity:0; transform:translate(-50%,-3px) } }
         .sully-video-stage-shell { animation: sully-call-stage-in 420ms cubic-bezier(.2,.8,.2,1) both; transition: height 320ms cubic-bezier(.2,.8,.2,1), min-height 320ms cubic-bezier(.2,.8,.2,1); }
         [data-call-video-layout="stage"] .sully-video-stage-shell { max-height: none; }
-        body.ios-keyboard-open [data-call-video-layout="stage"] .sully-video-stage-shell { max-height: 0; }
+        [data-call-video-layout] [data-call-composer] { position: absolute; bottom: calc(3.25rem + env(safe-area-inset-bottom)); left: 0; right: 0; z-index: 12; }
+        [data-call-video-layout] { container-type: size; }
+        [data-call-video-layout] [data-testid="video-call-compact-controls"] { margin-top: 3.25rem; }
+        [data-call-video-layout][data-composing] [data-call-composer] > :first-child { background: #24252b; color: white; }
         @media (prefers-reduced-motion: reduce) { .sully-video-stage-shell, .sully-call-video-subtitle, .sully-camera-emotion-readout { animation-duration:.01ms!important; transition-duration:.01ms!important; } }
       `}</style>
-      {avatarImportOverlay}
+      {avatarImportOverlay}{avatarConfirmDialog}
       {vroidBetaOverlay}
       {/* blurred character art */}
       <div
@@ -3498,7 +3483,7 @@ ${sentencePlan}`;
       {/* floating sparkles */}
       <div className="absolute inset-0 overflow-hidden pointer-events-none">
         {CALL_SPARKLES.map((p, i) => (
-          <span key={i} className="absolute rounded-full bg-white animate-pulse"
+          <span key={i} className={`absolute rounded-full animate-pulse ${lightTheme ? 'bg-[#262239]/75' : 'bg-white'}`}
             style={{ top: p.top, left: p.left, width: p.s, height: p.s, opacity: 0.5, animationDelay: `${i * 0.4}s`, boxShadow: `0 0 6px ${accentColor}` }} />
         ))}
       </div>
@@ -3506,8 +3491,8 @@ ${sentencePlan}`;
         {/* 键盘避让不在这里做 paddingBottom 兜底：交给全局 interactive-widget=resizes-content
             与 iOS 全屏 PWA 的 app 高度跟随可视区（见 utils/iosStandalone.ts），和聊天等其它 App 一致。 */}
       {/* top channel bar */}
-      <div className="relative shrink-0 px-5" style={{ paddingTop: 'max(2.25rem, var(--safe-top))' }}>
-        <div className="absolute left-5 leading-tight" style={{ top: 'max(2.25rem, var(--safe-top))' }}>
+      <div className="relative shrink-0 px-5" data-statusbar-tone={lightTheme ? undefined : 'light'} style={{ paddingTop: 'max(2.25rem, var(--chrome-top))' }}>
+        <div className="absolute left-5 leading-tight" style={{ top: 'max(2.25rem, var(--chrome-top))' }}>
           <div className="text-[9px] tracking-[0.28em] text-white/45 font-semibold">{callMode === 'video' ? 'SullyOS·糯米机 · VIDEO DATE' : 'PRIVATE CHANNEL'}</div>
           <div className="mt-1.5 flex items-center gap-1.5 text-[8px] tracking-[0.22em] text-white/35">
             {callMode === 'video' ? 'CHARACTER LINK' : 'VOICE SYNC'}
@@ -3518,11 +3503,11 @@ ${sentencePlan}`;
             </span>
           </div>
         </div>
-        <div className="absolute right-5 flex items-center gap-1 text-[9px] tracking-[0.2em] text-white/45 font-medium" style={{ top: 'max(2.25rem, var(--safe-top))' }}>
+        <div className="absolute right-5 flex items-center gap-1 text-[9px] tracking-[0.2em] text-white/45 font-medium" style={{ top: 'max(2.25rem, var(--chrome-top))' }}>
           信号良好
           <span className="flex items-end gap-[2px] h-2.5 ml-0.5">
             {[4, 6, 8, 10].map((h, i) => (
-              <span key={i} className="w-[2px] rounded-full" style={{ height: `${h}px`, background: i < 3 ? 'rgba(255,255,255,.65)' : accentColor }} />
+              <span key={i} className={`w-[2px] rounded-full ${i < 3 ? 'bg-white/65' : ''}`} style={{ height: `${h}px`, background: i < 3 ? undefined : accentColor }} />
             ))}
           </span>
           <span style={{ color: accentColor }}>✦</span>
@@ -3562,23 +3547,29 @@ ${sentencePlan}`;
           )}
         </div>
       </div>
-      {/* portrait + aura —— 键盘弹起时（body.ios-keyboard-open）整块收起，把可视区让给消息+输入框，
-          避免大头像把输入框顶出键盘上方的可视区（见 index.html 的 .sully-call-hero 规则）。 */}
+      {/* 视频取景保持尺寸。语音通话头像仍沿用 .sully-call-hero 的键盘收起规则。 */}
       {callMode === 'video' ? (
-        <div className={`sully-call-hero sully-stage-dark sully-video-stage-shell relative px-2 pb-2 pt-2 ${videoCallLayout === 'stage' ? 'flex-1 min-h-0' : 'shrink-0'} ${videoStageSize}`}>
+        <div data-call-touch-surface className={`sully-stage-dark sully-video-stage-shell relative px-2 pb-2 pt-2 ${videoCallLayout === 'stage' ? 'flex-1 min-h-0' : 'shrink-0'} ${videoStageSize}`}>
           <span className="pointer-events-none absolute left-3 top-3 z-20 h-8 w-8 rounded-tl-[1.8rem] border-l border-t" style={{ borderColor: `${accentColor}aa` }} aria-hidden />
           {userCameraMode === 'off' && <span className="pointer-events-none absolute right-3 top-3 z-20 h-8 w-8 rounded-tr-[1.8rem] border-r border-t" style={{ borderColor: `${accentColor}aa` }} aria-hidden />}
           <span className="pointer-events-none absolute bottom-3 left-3 z-20 text-[8px]" style={{ color: accentColor }} aria-hidden>✦</span>
           <span className="pointer-events-none absolute bottom-3 right-3 z-20 text-[7px] text-white/55" aria-hidden>✦</span>
           {/* The action editor owns its own WebGL preview; suspend this one. */}
-          <VRMVideoCallStage
+          {roleCamera.view === 'off' || roleCamera.view === 'chibi' ? (
+            <div className="call-role-only relative flex h-full min-h-0 items-center justify-center overflow-hidden rounded-3xl bg-[#201e26] text-sm text-white/60">
+              {roleCamera.view === 'chibi' ? <RolePlacementLayer key={selectedChar?.id} control={placement}>
+                <TokenImg value={roleChibi(selectedChar)!} alt="角色 Chibi" className="h-full max-h-full w-full object-contain" />
+              </RolePlacementLayer> : '角色镜头已关闭'}
+            </div>
+          ) : <VRMVideoCallStage
             characterName={selectedChar?.name || '未选择'}
             fallbackAvatar={selectedChar?.avatar}
-            model={!showLive2DSettings && selectedVisualSource === 'model' ? selectedChar?.videoAvatar : undefined}
-            staticAvatarSource={staticVideoAvatarActive ? selectedVisualSource : undefined}
+            model={!showLive2DSettings && roleCamera.view === 'model' ? selectedChar?.videoAvatar : undefined}
+            staticAvatarSource={staticVideoSource}
             staticPortraitValue={staticVideoPortrait}
             staticExpressionKey={staticVideoExpressionKey}
             staticSpriteConfig={selectedChar?.spriteConfig}
+            rolePlacement={placement}
             motionState={displayCallState}
             emotion={avatarEmotion}
             audioFeed={getAudioFeed()}
@@ -3595,7 +3586,19 @@ ${sentencePlan}`;
             onExpressionsDiscovered={names => { vrmExpressionsRef.current = names; }}
             onAvatarTouch={handleAvatarTouch}
             maxFps={30}
-          />
+          />}
+          <div className="absolute left-4 bottom-4 z-30 flex items-center gap-1 rounded-xl bg-black/75 p-1 text-xs text-white [color-scheme:dark]">
+            <button type="button" onClick={roleCamera.toggle} aria-label={roleCamera.enabled ? '关闭角色镜头' : '开启角色镜头'} aria-pressed={roleCamera.enabled} className="p-2">
+              {roleCamera.enabled ? <VideoCamera size={18}/> : <VideoCameraSlash size={18}/>}
+            </button>
+            <RoleCameraSelect char={selectedChar} camera={roleCamera}/>
+            <button type="button" ref={placementButton} aria-expanded={placementOpen} className="min-h-11 px-2" onClick={() => setPlacementOpen(open => !open)}>构图</button>
+          </div>
+          {placementOpen && <div role="region" aria-label="角色构图" onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); closePlacement(); } }}
+            className="absolute inset-x-3 bottom-16 z-40 max-h-[80%] overflow-auto rounded-xl bg-[#17191b] px-4 py-2 text-white shadow-xl">
+            <RolePlacementSettings key={selectedChar?.id} control={placement} expanded/>
+            <button type="button" className="min-h-11 px-2" onClick={closePlacement}>返回通话</button>
+          </div>}
           <AvatarTouchFeedback
             characterName={selectedChar?.name || '对方'}
             accentColor={accentColor}
@@ -3612,7 +3615,13 @@ ${sentencePlan}`;
                   ? fakeUserCameraUrl
                     ? <img src={fakeUserCameraUrl} alt="用户静态画面" className="h-full w-full object-cover" />
                     : <div className="flex h-full w-full items-center justify-center text-[8px] text-white/35">NO IMAGE</div>
-                  : <video ref={userCameraVideoRef} muted playsInline autoPlay className="h-full w-full scale-x-[-1] object-cover" />}
+                  : <video ref={userCameraVideoRef} muted playsInline autoPlay className="h-full w-full object-cover" style={{ transform: userCameraFacing === 'user' ? 'scaleX(-1)' : undefined }} />}
+                {(userCameraMode === 'emotion' || userCameraMode === 'snapshot') && <button
+                  type="button" aria-label="切换前后摄像头" title="切换前后摄像头"
+                  disabled={userCameraLoading}
+                  onClick={() => void startUserCamera(userCameraMode, userCameraFacing === 'user' ? 'environment' : 'user')}
+                  className="absolute right-1 top-1 z-20 flex h-9 w-9 items-center justify-center rounded-full bg-black/50 text-white disabled:opacity-40"
+                ><ArrowsClockwise size={19} /></button>}
                 <div className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-black/70 to-transparent" aria-hidden />
                 <span
                   className={`absolute left-2 top-2 rounded-full border border-white/15 bg-black/50 px-1.5 py-0.5 text-[6px] font-semibold tracking-[0.14em] backdrop-blur-md ${userCameraMode === 'emotion' ? 'text-emerald-200' : userCameraMode === 'snapshot' ? 'text-violet-200' : 'text-white/70'}`}
@@ -3828,31 +3837,47 @@ ${sentencePlan}`;
         {errorMessage && <div className="text-xs text-rose-300/80 px-1">{errorMessage}</div>}
       </div>
       )}
+      <StreamingVoiceBar state={streamingVoice.state} onStop={pauseAudio} />
       {showInputPanel && (
-        <div className={`shrink-0 ${callMode === 'video' ? 'px-3 pb-1.5' : 'px-4 pb-2'}`}>
+        <div data-call-composer className={`shrink-0 ${callMode === 'video' ? 'px-3 pb-1.5' : 'px-4 pb-2'}`}>
           <div className={`${callMode === 'video' ? 'rounded-[1.15rem] p-1.5' : 'rounded-2xl p-2'} border border-white/12 bg-black/30 backdrop-blur-md flex gap-2 items-center`} style={{ boxShadow: `inset 0 0 20px ${accentColor}1f` }}>
-            {sttSupported && (
-              <button
-                onClick={toggleStt}
-                disabled={sendingBusy}
-                title={isListening ? '结束语音输入' : '按一下开始说话'}
-                className="w-9 h-9 rounded-full flex items-center justify-center shrink-0 transition active:scale-90 disabled:opacity-40"
-                style={isListening ? { background: '#f0569f', boxShadow: '0 0 14px #f0569f99' } : { background: 'rgba(255,255,255,0.08)' }}
-              >
-                <Microphone size={18} weight="fill" className={isListening ? 'text-white animate-pulse' : 'text-white/70'} />
-              </button>
-            )}
+            <button
+              onClick={toggleStt}
+              disabled={sendingBusy || isTranscribing}
+              title={isTranscribing ? '正在转写语音…' : isListening ? '结束语音输入' : `按一下开始说话（${getSttProviderLabel(activeSttProvider)}）`}
+              className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 transition active:scale-90 disabled:opacity-40 ${!isListening && !isTranscribing ? 'bg-white/8' : ''}`}
+              style={
+                isListening
+                  ? { background: '#f0569f', boxShadow: '0 0 14px #f0569f99' }
+                  : isTranscribing
+                    ? { background: `${accentColor}55`, boxShadow: `0 0 12px ${accentColor}66` }
+                    : undefined
+              }
+            >
+              <Microphone size={18} weight="fill" className={isListening ? 'keep-white text-white animate-pulse' : isTranscribing ? 'text-white animate-pulse' : 'text-white/70'} />
+            </button>
             <input
               ref={draftInputRef}
               value={draftInput}
               onChange={(e) => setDraftInput(e.target.value)}
               className="flex-1 min-w-0 bg-transparent px-2 text-sm outline-none placeholder:text-white/35"
-              placeholder={isListening ? '在听你说……' : sendingBusy ? `${selectedChar?.name || '对方'}正在想……` : pendingCallRetryText ? '上次回复中断，可直接重试' : `想对${selectedChar?.name || '对方'}说什么？`}
+              placeholder={isTranscribing ? `正在转写语音（${getSttProviderLabel(activeSttProvider)}）……` : isListening ? '在听你说，说完再点一下麦克风……' : sendingBusy ? `${selectedChar?.name || '对方'}正在想……` : pendingCallRetryText ? '上次回复中断，可直接重试' : `想对${selectedChar?.name || '对方'}说什么？`}
             />
-            <button onClick={handleTurn} disabled={sendingBusy} className="keep-white shrink-0 px-4 py-2 rounded-xl text-sm font-medium text-white disabled:opacity-40 transition active:scale-95" style={{ backgroundColor: accentColor, boxShadow: `0 0 16px ${accentColor}66` }}>{sendingBusy ? '…' : '发送'}</button>
+            <button onClick={handleTurn} disabled={sendingBusy || isTranscribing} className="keep-white shrink-0 px-4 py-2 rounded-xl text-sm font-medium text-white disabled:opacity-40 transition active:scale-95" style={{ backgroundColor: accentColor, boxShadow: `0 0 16px ${accentColor}66` }}>{sendingBusy ? '…' : '发送'}</button>
           </div>
           {!sendingBusy && pendingCallRetryText && !draftInput.trim() && <div className="text-[10px] text-amber-200/70 mt-1 px-1">上一句话还没得到回复，点击重试即可继续</div>}
-          {isListening && <div className="text-[10px] text-white/40 mt-1 px-1 animate-pulse">正在聆听，点麦克风结束</div>}
+          {isListening && (
+            <div className="text-[10px] text-white/45 mt-1 px-1 animate-pulse">
+              {activeSttProvider === 'doubao'
+                ? '正在聆听，点麦克风结束'
+                : `正在录音（${getSttProviderLabel(activeSttProvider)}），说完再点一下麦克风转成文字`}
+            </div>
+          )}
+          {!isListening && isTranscribing && (
+            <div className="text-[10px] text-white/45 mt-1 px-1 animate-pulse">
+              正在通过 {getSttProviderLabel(activeSttProvider)} 识别刚才那句话……
+            </div>
+          )}
         </div>
       )}
       <div className={`shrink-0 ${callMode === 'video' ? 'px-3 pb-2 pt-0.5' : 'px-7 pb-2 pt-1.5'}`} data-testid={callMode === 'video' ? 'video-call-compact-controls' : undefined}>
@@ -3860,19 +3885,19 @@ ${sentencePlan}`;
           className={`${callMode === 'video' ? 'grid grid-cols-5 items-center gap-1 rounded-[1.35rem] border border-white/12 bg-black/30 px-1.5 py-1.5 backdrop-blur-xl' : 'flex items-start justify-between'}`}
           style={callMode === 'video' ? { boxShadow: `inset 0 1px 0 ${accentColor}32, 0 14px 32px rgba(0,0,0,.2)` } : undefined}
         >
-          {/* mic */}
-          <button onClick={() => setShowInputPanel(prev => !prev)} className={`flex flex-col items-center transition active:scale-95 ${callMode === 'video' ? 'gap-0.5' : 'gap-1.5'}`}>
-            <span className={`${callControlSize} rounded-full border flex items-center justify-center backdrop-blur-md transition mx-auto`}
-              style={showInputPanel ? { background: `${accentColor}33`, borderColor: `${accentColor}88`, boxShadow: `0 0 18px ${accentColor}55` } : { background: 'rgba(255,255,255,0.06)', borderColor: 'rgba(255,255,255,0.15)' }}>
-              <Microphone size={22} weight="fill" className="text-white/90" />
+          {/* 输入栏开关：控制的是底部输入栏（文字框 + 语音输入），不是麦克风本身 */}
+          <button onClick={() => setShowInputPanel(prev => !prev)} aria-pressed={showInputPanel} className={`flex flex-col items-center transition active:scale-95 ${callMode === 'video' ? 'gap-0.5' : 'gap-1.5'}`}>
+            <span className={`${callControlSize} rounded-full border flex items-center justify-center backdrop-blur-md transition mx-auto ${showInputPanel ? '' : 'bg-white/[0.06] border-white/15'}`}
+              style={showInputPanel ? { background: `${accentColor}33`, borderColor: `${accentColor}88`, boxShadow: `0 0 18px ${accentColor}55` } : undefined}>
+              <Keyboard size={22} weight="fill" className="text-white/90" />
             </span>
-            <span className="text-[10px] text-white/70">麦克风</span>
-            {callMode !== 'video' && <span className="text-[8px] tracking-[0.15em]" style={{ color: showInputPanel ? accentColor : 'rgba(255,255,255,0.3)' }}>{showInputPanel ? 'ON' : 'OFF'}</span>}
+            <span className="text-[10px] text-white/70">输入栏</span>
+            {callMode !== 'video' && <span className={`text-[8px] tracking-[0.15em] ${showInputPanel ? '' : 'text-white/30'}`} style={showInputPanel ? { color: accentColor } : undefined}>{showInputPanel ? '开' : '关'}</span>}
           </button>
           {callMode === 'video' && (
             <button onClick={() => setShowUserCameraModePicker(true)} title="选择用户摄像头方式" className="flex flex-col items-center gap-0.5 transition active:scale-95">
-              <span className={`${callControlSize} rounded-full border flex items-center justify-center backdrop-blur-md transition mx-auto`}
-                style={userCameraMode !== 'off' ? { background: `${accentColor}33`, borderColor: `${accentColor}88`, boxShadow: `0 0 18px ${accentColor}55` } : { background: 'rgba(255,255,255,0.06)', borderColor: 'rgba(255,255,255,0.15)' }}>
+              <span className={`${callControlSize} rounded-full border flex items-center justify-center backdrop-blur-md transition mx-auto ${userCameraMode !== 'off' ? '' : 'bg-white/[0.06] border-white/15'}`}
+                style={userCameraMode !== 'off' ? { background: `${accentColor}33`, borderColor: `${accentColor}88`, boxShadow: `0 0 18px ${accentColor}55` } : undefined}>
                 {userCameraMode !== 'off'
                   ? <VideoCamera size={21} weight="fill" className="text-white/90" />
                   : <VideoCameraSlash size={21} weight="fill" className={userCameraLoading ? 'animate-pulse text-white/70' : 'text-white/48'} />}
@@ -3882,12 +3907,12 @@ ${sentencePlan}`;
           )}
           {/* translate */}
           <button onClick={() => setShowLangPicker(prev => !prev)} title="语音语种" className={`flex flex-col items-center transition active:scale-95 ${callMode === 'video' ? 'gap-0.5' : 'gap-1.5'}`}>
-            <span className={`${callControlSize} rounded-full border flex items-center justify-center backdrop-blur-md transition mx-auto`}
-              style={voiceLang ? { background: `${accentColor}33`, borderColor: `${accentColor}88`, boxShadow: `0 0 18px ${accentColor}55` } : { background: 'rgba(255,255,255,0.06)', borderColor: 'rgba(255,255,255,0.15)' }}>
+            <span className={`${callControlSize} rounded-full border flex items-center justify-center backdrop-blur-md transition mx-auto ${voiceLang ? '' : 'bg-white/[0.06] border-white/15'}`}
+              style={voiceLang ? { background: `${accentColor}33`, borderColor: `${accentColor}88`, boxShadow: `0 0 18px ${accentColor}55` } : undefined}>
               <Translate size={22} weight="fill" className="text-white/90" />
             </span>
             <span className="text-[10px] text-white/70">翻译</span>
-            {callMode !== 'video' && <span className="text-[8px] tracking-[0.15em]" style={{ color: voiceLang ? accentColor : 'rgba(255,255,255,0.3)' }}>{voiceLang ? 'ON' : 'OFF'}</span>}
+            {callMode !== 'video' && <span className={`text-[8px] tracking-[0.15em] ${voiceLang ? '' : 'text-white/30'}`} style={voiceLang ? { color: accentColor } : undefined}>{voiceLang ? '开' : '关'}</span>}
           </button>
           {/* end call */}
           <button onClick={handleHangup} className={`flex flex-col items-center transition active:scale-95 ${callMode === 'video' ? 'gap-0.5' : 'gap-1.5'}`}>
@@ -3908,14 +3933,14 @@ ${sentencePlan}`;
             title={isSpeakerOn ? '外放开启' : '外放关闭'}
             className={`flex flex-col items-center transition active:scale-95 ${callMode === 'video' ? 'gap-0.5' : 'gap-1.5'}`}
           >
-            <span className={`${callControlSize} rounded-full border flex items-center justify-center backdrop-blur-md transition mx-auto`}
-              style={isSpeakerOn ? { background: `${accentColor}33`, borderColor: `${accentColor}88`, boxShadow: `0 0 18px ${accentColor}55` } : { background: 'rgba(255,255,255,0.06)', borderColor: 'rgba(255,255,255,0.15)' }}>
+            <span className={`${callControlSize} rounded-full border flex items-center justify-center backdrop-blur-md transition mx-auto ${isSpeakerOn ? '' : 'bg-white/[0.06] border-white/15'}`}
+              style={isSpeakerOn ? { background: `${accentColor}33`, borderColor: `${accentColor}88`, boxShadow: `0 0 18px ${accentColor}55` } : undefined}>
               {isSpeakerOn
                 ? <SpeakerHigh size={22} weight="fill" className="text-white/90" />
                 : <SpeakerSlash size={22} weight="fill" className="text-white/50" />}
             </span>
             <span className="text-[10px] text-white/70">外放</span>
-            {callMode !== 'video' && <span className="text-[8px] tracking-[0.15em]" style={{ color: isSpeakerOn ? accentColor : 'rgba(255,255,255,0.3)' }}>{isSpeakerOn ? 'ON' : 'OFF'}</span>}
+            {callMode !== 'video' && <span className={`text-[8px] tracking-[0.15em] ${isSpeakerOn ? '' : 'text-white/30'}`} style={isSpeakerOn ? { color: accentColor } : undefined}>{isSpeakerOn ? '开' : '关'}</span>}
           </button>
         </div>
       </div>
@@ -3950,7 +3975,21 @@ ${sentencePlan}`;
               <button onClick={() => void applyBgUrlInput()} className="keep-white shrink-0 px-4 rounded-xl text-sm font-medium text-white transition active:scale-95" style={{ backgroundColor: accentColor }}>使用</button>
             </div>
             {selectedChar?.videoCallBackground && (
-              <button onClick={() => { void applyStageBackground(undefined); setShowBgPicker(false); addToast('已恢复默认背景', 'success'); }} className="w-full py-2 text-xs text-white/45 transition active:opacity-60">
+              <button
+                onClick={async () => {
+                  const confirmed = await requestConfirm({
+                    title: '恢复默认背景？',
+                    message: '将移除当前自定义视频通话背景并恢复默认画面。',
+                    confirmText: '恢复默认',
+                    variant: 'warning',
+                  });
+                  if (!confirmed) return;
+                  await applyStageBackground(undefined);
+                  setShowBgPicker(false);
+                  addToast('已恢复默认背景', 'success');
+                }}
+                className="w-full py-2 text-xs text-white/45 transition active:opacity-60"
+              >
                 恢复默认背景
               </button>
             )}
@@ -4033,6 +4072,11 @@ ${sentencePlan}`;
       {showLive2DSettings && selectedChar?.videoAvatar?.format === 'live2d' && (
         <div className="sully-stage-dark" style={{ display: 'contents' }}>
           <Live2DActionSettings
+            key={selectedChar.id + ':' + selectedChar.videoAvatar.assetId}
+            characterId={selectedChar.id}
+            apiConfig={apiConfig}
+            onSaveAction={action => saveLive2DAction(selectedChar.id, selectedChar.videoAvatar!.assetId, action)}
+            rolePlacement={placement}
             config={selectedChar.videoAvatar}
             characterName={selectedChar.name}
             accentColor={accentColor}
@@ -4048,7 +4092,10 @@ ${sentencePlan}`;
         </div>
       )}
       </div>
+      {confirmDialog}
     </div>
   );
 };
 export default CallApp;
+import { useAppShortcut } from '../utils/appShortcutLaunch';
+import { AppID as ShortcutAppID } from '../types';

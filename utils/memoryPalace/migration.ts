@@ -15,6 +15,7 @@ import { vectorizeAndStore } from './vectorStore';
 import { buildLinks } from './links';
 import { runConsolidation } from './consolidation';
 import { safeFetchJson } from '../safeApi';
+import { describeOutputLimit } from '../outputLimit';
 import { safeParseJsonArray } from './jsonUtils';
 import {
     buildRelatedMemoriesBlock, buildRelatedToRule, buildRelatedToFormatHint,
@@ -77,12 +78,13 @@ interface ChunkExtractionResult {
 async function extractMonthMemories(
     monthKey: string,
     dailyLogs: MemoryFragment[],
+    charId: string,
     charName: string,
     charContext: string,
     llmConfig: LightLLMConfig,
     userName: string | undefined,
     relatedMemories: RelatedMemoryRef[],
-): Promise<ChunkExtractionResult> {
+    ): Promise<ChunkExtractionResult> {
 
     // 拼接该月所有日度总结，不截断
     const logsText = dailyLogs
@@ -142,7 +144,7 @@ date 字段填记忆对应的大概日期。`;
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${llmConfig.apiKey}`,
+                    'Authorization': `Bearer ${llmConfig.apiKey || 'sk-none'}`,
                 },
                 body: JSON.stringify({
                     model: llmConfig.model,
@@ -156,11 +158,12 @@ date 字段填记忆对应的大概日期。`;
                     max_tokens: 12000,
                     stream: false,
                 }),
+                __sullyFixedOutputLimit: true,
             },
             1,         // 失败只再试 1 次（整体 3 次 × 5min = 15min 太久）
             5 * 60_000, // 单次 5 分钟硬超时：第一批 142s 就过了，若超过 5min 基本是 provider 卡死，
                        // 继续等只会让用户误以为整页冻住（实际主线程闲着等 fetch），主动 abort 切下一批。
-            { appName: '记忆宫殿', purpose: '记忆迁移' }
+            { appId: 'memorypalace', appName: '记忆宫殿', charId, charName, purpose: '记忆迁移' }
         );
 
         const reply = data.choices?.[0]?.message?.content || '';
@@ -168,7 +171,7 @@ date 字段填记忆对应的大概日期。`;
 
         if (!Array.isArray(parsed) || parsed.length === 0) {
             if (reply.trim().length > 0) {
-                console.warn(`🏰 [Migration] ${monthKey}: LLM 返回了内容但解析为空，原始回复前200字: ${reply.slice(0, 200)}`);
+                console.warn(`🏰 [Migration] ${monthKey}: LLM 返回了内容但解析为空${describeOutputLimit(data)}，原始回复前200字: ${reply.slice(0, 200)}`);
             } else {
                 console.warn(`🏰 [Migration] ${monthKey}: LLM 返回空内容`);
             }
@@ -331,7 +334,7 @@ export async function migrateOldMemories(
     userName?: string,
     /** 可选：传入则迁移尾部的 consolidation room 变更会同步到 Supabase */
     remoteConfig?: import('./types').RemoteVectorConfig,
-): Promise<{ migrated: number; skipped: number; months: number }> {
+    ): Promise<{ migrated: number; skipped: number; months: number }> {
 
     if (memories.length === 0) return { migrated: 0, skipped: 0, months: 0 };
 
@@ -415,8 +418,7 @@ export async function migrateOldMemories(
         console.log(`🏰 [Migration] [${i + 1}/${total}] 开始 LLM 提取 → ${currentLabel}（${dailyLogs.length} 条日度总结），模型: ${llmConfig.model}`);
         const llmStart = Date.now();
         const { items, rawRelated } = await extractMonthMemories(
-            currentLabel, dailyLogs, charName, charContext || '', llmConfig, userName, relatedRefs,
-        );
+            currentLabel, dailyLogs, charId, charName, charContext || '', llmConfig, userName, relatedRefs, );
         const llmElapsed = ((Date.now() - llmStart) / 1000).toFixed(1);
         console.log(`🏰 [Migration] [${i + 1}/${total}] LLM 提取完成 ← ${currentLabel}: ${items.length} 条记忆，耗时 ${llmElapsed}s`);
 

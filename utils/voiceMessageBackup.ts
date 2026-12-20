@@ -49,6 +49,14 @@ const isRestorableVoiceAsset = (asset: AssetRecord): asset is AssetRecord & { id
     && (isCompanionVoiceAssetId(asset.id) || asset.id.startsWith(VOICE_FAVORITE_AUDIO_PREFIX) || asset.id.startsWith(VOICE_MESSAGE_ASSET_PREFIX))
 );
 
+/** A message recording may be a favorite. Never exclude it by key alone when
+ * exporting favorites, as the flag lives in the value. */
+export function mayIncludeVoiceAsset(id: string, includeFavorites: boolean): boolean {
+    if (id.startsWith('tts_')) return false;
+    return includeFavorites || !(isCompanionVoiceAssetId(id) || id === VOICE_FAVORITES_INDEX_ASSET_ID
+        || id.startsWith(VOICE_FAVORITE_AUDIO_PREFIX) || id.startsWith(VOICE_MESSAGE_ASSET_PREFIX));
+}
+
 /**
  * Portable backups omit reproducible TTS cache rows and ordinary per-message
  * voice rows. The favorites index, favorite audio, and saved companion-preset
@@ -57,10 +65,8 @@ const isRestorableVoiceAsset = (asset: AssetRecord): asset is AssetRecord & { id
 export const shouldIncludeVoiceRelatedAssetInBackup = (value: unknown, includeFavorites = true): boolean => {
     const asset = value as AssetRecord | null | undefined;
     if (!asset || typeof asset.id !== 'string') return true;
-    if (asset.id.startsWith('tts_')) return false;
-    if (isCompanionVoiceAssetId(asset.id)) return includeFavorites;
-    if (asset.id === VOICE_FAVORITES_INDEX_ASSET_ID || asset.id.startsWith(VOICE_FAVORITE_AUDIO_PREFIX)) return includeFavorites;
-    if (asset.id.startsWith(VOICE_MESSAGE_ASSET_PREFIX)) return includeFavorites && asset.data?.favorite === true;
+    if (!mayIncludeVoiceAsset(asset.id, includeFavorites)) return false;
+    if (asset.id.startsWith(VOICE_MESSAGE_ASSET_PREFIX)) return asset.data?.favorite === true;
     return true;
 };
 
@@ -81,6 +87,22 @@ const safeVoiceFilename = (id: string, index: number): string => {
     const safeId = id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120) || `voice_${index}`;
     return `${safeId}_${index}.bin`;
 };
+
+/** Synchronous cursor-safe export. Queue the Blob itself; read it only when its
+ * ZIP entry is compressed. Marker semantics match the legacy byte writer. */
+export function externalizeVoiceMessageBlob(
+    value: unknown,
+    index: number,
+    writeBlob: (path: string, blob: Blob) => void,
+): void {
+    const asset = value as AssetRecord;
+    if (!isVoiceAsset(asset) || !asset.data || !(asset.data.blob instanceof Blob)) return;
+    const blob = asset.data.blob;
+    const backupDir = isCompanionVoiceAssetId(asset.id) ? COMPANION_VOICE_BACKUP_DIR : VOICE_BACKUP_DIR;
+    const path = `${backupDir}/${safeVoiceFilename(asset.id, index)}`;
+    writeBlob(path, blob);
+    asset.data.blob = { [VOICE_BACKUP_MARKER]: true, path, mimeType: blob.type || 'audio/mpeg', size: blob.size } satisfies VoiceBackupBlobMarker;
+}
 
 /**
  * Mutates the export clone in place. Dedicated favorite audio rows, the legacy
@@ -128,10 +150,10 @@ export async function restoreVoiceMessageBlobs(
         const marker = asset.data.blob;
         const bytes = await readFile(marker.path);
         if (!bytes) {
-            throw new Error(`损坏的备份包：缺少语音文件 ${marker.path}，已中止导入（数据未改动）。`);
+            throw new Error(`损坏的备份包：缺少语音文件 ${marker.path}，已中止导入。`);
         }
         if (bytes.byteLength !== marker.size) {
-            throw new Error(`损坏的备份包：语音文件 ${marker.path} 大小不符，已中止导入（数据未改动）。`);
+            throw new Error(`损坏的备份包：语音文件 ${marker.path} 大小不符，已中止导入。`);
         }
         // Copy into a fresh ArrayBuffer: TS 5.7 models an arbitrary Uint8Array's
         // backing store as ArrayBufferLike (possibly SharedArrayBuffer), while

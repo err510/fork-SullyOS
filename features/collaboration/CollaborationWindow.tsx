@@ -1,3 +1,7 @@
+import CollaborationBeautyLibrary from './CollaborationBeautyLibrary';
+import { packageHas } from '../../utils/iosPackage';
+import type {CollaborationAppearance} from './appearance';
+import {COLLABORATION_UI_THEME_CSS} from './themeCss';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
@@ -26,20 +30,28 @@ import {
   Trash,
   X,
 } from '@phosphor-icons/react';
-import type { APIConfig, ApiPreset, CharacterProfile, ChatTheme, Emoji, EmojiCategory, GroupProfile, Message, RealtimeConfig, UserProfile } from '../../types';
+import type { APIConfig, ApiPreset, CharacterProfile, ChatTheme, DialogueApiConfig, Emoji, EmojiCategory, GroupProfile, Message, RealtimeConfig, UserProfile } from '../../types';
+import { OSPreviewProvider, useOS } from '../../context/OSContext';
+import ApiSlotEditor from '../../components/settings/ApiSlotEditor';
+import { describeDialogueApi } from '../../utils/characterApi';
+import { normalizeApiPreset } from '../../utils/apiConfigNormalize';
+import { COLLABORATION_UI_THEMES, THEME_AVATAR_MODE, resolveCollaborationAppearance, validateCollaborationCss, COLLABORATION_CSS_EXAMPLE } from './appearance';
+import collaborationAppearanceCss from './appearance.css?inline';
+import CssCodeEditor from '../../components/chat/CssCodeEditor';
+import BlobRefStyle from '../../components/chat/BlobRefStyle';
 import TokenImg from '../../components/os/TokenImg';
+import OverflowRow from '../../components/os/OverflowRow';
 import { bucketFewCount, trackEvent } from '../../utils/analytics';
 import { processImageToBlob } from '../../utils/file';
 import { shareOrDownloadBlob } from '../../utils/shareExport';
 import { describeImageWithVisionApi } from '../../utils/visionApi';
 import { loadCollaborationChatHistory, selectCollaborationTransfer } from './chatBridge';
 import {
-  collaborationProfileFromApi,
-  collaborationProfileMatches,
-  fetchCollaborationModels,
+  collaborationProfileFromSlot,
+  collaborationProfileToSlot,
   hydrateCollaborationApiSettings,
 } from './api';
-import { buildCollaborationContextSnapshot, buildCollaborationTurnMemoryContext, buildLiveCollaborationChatContext } from './context';
+import { collaborationThinkingPrompt, buildCollaborationContextSnapshot, buildCollaborationTurnMemoryContext, buildLiveCollaborationChatContext } from './context';
 import { runCollaborationTurn, isCollaborationApiConfigured, summarizeCollaborationForMemory } from './engine';
 import { collaborationBlobToDataUrl, extractSourceFile, isCollaborationImageFile, materializeArtifact, parseArtifactBlocks } from './files';
 import { normalizeCollaborationVisibleText, parseCollaborationMarkdown } from './markdown';
@@ -47,15 +59,21 @@ import type { CollaborationInlineSpan } from './markdown';
 import { parseCollaborationRichOutput, resolveCollaborationEmoji, sanitizeCollaborationRichOutputSource } from './richOutput';
 import { canSynthesizeSpeech, providerUsesRawVoiceMarkup, synthesizeSpeechDetailed } from '../../utils/ttsRouter';
 import { CollaborationStore } from './store';
+import { changeMakerSelection } from './makerSelection';
 import { COLLABORATION_LIBRARY_GROUP_LABELS, collaborationLibraryGroupOf, type CollaborationLibraryGroup } from './chatLibrary';
 import {
   buildInstallablePreviewDocument,
+  installableToChatTheme,
   COLLABORATION_MAKERS,
   COLLABORATION_MAKER_MAP,
   materializeInstallableArtifact,
   parseInstallableArtifactBlocks,
   validateInstallableArtifact,
 } from './makers';
+import BeautyPresetPreview from '../../components/share/BeautyPresetPreview';
+import BeautyConfirmDialog from '../../components/share/BeautyConfirmDialog';
+import { CustomWidgetPreview } from '../../components/launcher/CustomWidgetManager';
+import { validateCustomWidget } from '../../utils/launcherWidgetTemplate';
 import type {
   CollaborationApiProfile,
   CollaborationArtifactFormat,
@@ -152,149 +170,7 @@ const analyticsMakerKind = (value: string | undefined): string => (
   value && Object.prototype.hasOwnProperty.call(COLLABORATION_MAKER_MAP, value) ? value : 'unknown'
 );
 
-const COLLABORATION_UI_THEMES: Array<{
-  id: CollaborationUiTheme;
-  label: string;
-  caption: string;
-  presence: string;
-  emptyTitle: string;
-  emptyDescription: string;
-  swatches: [string, string, string];
-}> = [
-  { id: 'sully', label: '角色气泡', caption: 'SullyOS 原生布局', presence: '默认双方头像', emptyTitle: '从一件具体的事开始', emptyDescription: '上传资料或参考图，也可以直接告诉角色想完成什么。', swatches: ['#f4f6fa', '#ffffff', '#6366f1'] },
-  { id: 'gpt', label: '黑白助手', caption: '克制的 AI 对话布局', presence: '默认不显示头像', emptyTitle: '有什么可以帮忙完成？', emptyDescription: '输入任务、上传文件或图片，或者选择一个制作能力开始。', swatches: ['#ffffff', '#f4f4f4', '#000000'] },
-  { id: 'claude', label: '暖纸长文', caption: '适合阅读与写作', presence: '默认不显示头像', emptyTitle: '今天想一起做些什么？', emptyDescription: '把资料和目标交给角色，适合整理、写作与长文制作。', swatches: ['#f7f6f2', '#eee9df', '#d97757'] },
-  { id: 'gemini', label: '渐光协作', caption: '轻盈的助手工作台', presence: '默认只显示角色', emptyTitle: '你好，今天一起完成什么？', emptyDescription: '角色会带着最近聊天里的连续感，在这里专心处理任务。', swatches: ['#ffffff', '#eef3ff', '#4d75e8'] },
-  { id: 'kimi', label: '轻量资料', caption: '资料与文档优先', presence: '默认不显示头像', emptyTitle: '嗨，想从什么任务开始？', emptyDescription: '上传长文档、参考图或直接描述目标，角色会整理好再交付。', swatches: ['#f6f8fc', '#ffffff', '#2864ff'] },
-  { id: 'deepseek', label: '理性工作台', caption: '清楚的推理分区', presence: '默认不显示头像', emptyTitle: '有什么可以帮到你？', emptyDescription: '描述问题或上传资料、图片，角色会按步骤分析并完成。', swatches: ['#f5f7fb', '#ffffff', '#4d6bfe'] },
-];
-type CollaborationUiThemeSpec = (typeof COLLABORATION_UI_THEMES)[number];
 
-const THEME_AVATAR_MODE: Record<CollaborationUiTheme, Exclude<CollaborationAvatarMode, 'theme'>> = {
-  sully: 'both',
-  gpt: 'none',
-  claude: 'none',
-  gemini: 'character',
-  kimi: 'none',
-  deepseek: 'none',
-};
-
-const COLLABORATION_UI_THEME_CSS = `
-.collab-ui-root{--collab-bg:#f4f6fa;--collab-panel:rgba(255,255,255,.84);--collab-panel-solid:#fff;--collab-ink:#1e293b;--collab-muted:#94a3b8;--collab-line:rgba(148,163,184,.28);--collab-accent:#6366f1;--collab-user:#6366f1;--collab-user-ink:#fff;background-color:var(--collab-bg)!important;color:var(--collab-ink)}
-.collab-safe-header{height:calc(4rem + var(--safe-top,0px))!important;padding-top:var(--safe-top,0px)}
-.collab-brand-mark,.collab-brand-label,.collab-assistant-mark,.collab-empty-brand,.collab-empty-companion{display:none}
-.collab-mode-brand,.collab-mode-brand-title{display:none}
-.collab-ui-gpt{--collab-bg:#fff;--collab-panel:#fff;--collab-panel-solid:#fff;--collab-ink:#0d0d0d;--collab-muted:#676767;--collab-line:#dedede;--collab-accent:#000;--collab-user:#f4f4f4;--collab-user-ink:#0d0d0d}
-.collab-ui-claude{--collab-bg:#f7f6f2;--collab-panel:#f7f6f2;--collab-panel-solid:#fff;--collab-ink:#292522;--collab-muted:#756f69;--collab-line:#ddd8ce;--collab-accent:#d97757;--collab-user:#eee9df;--collab-user-ink:#292522}
-.collab-ui-gemini{--collab-bg:#fff;--collab-panel:rgba(255,255,255,.96);--collab-panel-solid:#fff;--collab-ink:#1f1f1f;--collab-muted:#5f6368;--collab-line:#dfe3eb;--collab-accent:#315ed1;--collab-user:#eef3ff;--collab-user-ink:#1f1f1f;background-image:radial-gradient(circle at 50% 32%,rgba(89,121,232,.08),transparent 27%)!important}
-.collab-ui-kimi{--collab-bg:#f6f8fc;--collab-panel:rgba(255,255,255,.96);--collab-panel-solid:#fff;--collab-ink:#202331;--collab-muted:#7b8193;--collab-line:#e7eaf1;--collab-accent:#2864ff;--collab-user:#e9efff;--collab-user-ink:#172453}
-.collab-ui-deepseek{--collab-bg:#f5f7fb;--collab-panel:rgba(255,255,255,.96);--collab-panel-solid:#fff;--collab-ink:#202739;--collab-muted:#778099;--collab-line:#e3e8f2;--collab-accent:#4d6bfe;--collab-user:#e8edff;--collab-user-ink:#20367d}
-.collab-ui-root:not(.collab-ui-sully) .collab-ui-header,.collab-ui-root:not(.collab-ui-sully) .collab-ui-composer,.collab-ui-root:not(.collab-ui-sully) .collab-settings-panel{background:var(--collab-panel)!important;border-color:var(--collab-line)!important;color:var(--collab-ink)!important}
-.collab-ui-root:not(.collab-ui-sully) .collab-entry-chooser{background:var(--collab-bg);color:var(--collab-ink)}
-.collab-ui-root:not(.collab-ui-sully) .collab-entry-chooser h2,.collab-ui-root:not(.collab-ui-sully) .collab-entry-chooser button span{color:var(--collab-ink)}
-.collab-ui-root:not(.collab-ui-sully) .collab-entry-chooser p,.collab-ui-root:not(.collab-ui-sully) .collab-entry-chooser button span+span{color:var(--collab-muted)}
-.collab-ui-root:not(.collab-ui-sully) .collab-thinking{background:color-mix(in srgb,var(--collab-accent) 5%,var(--collab-panel-solid));border-color:var(--collab-line);color:var(--collab-ink)}
-.collab-ui-root:not(.collab-ui-sully) .collab-ui-header{height:calc(56px + var(--safe-top,0px))!important;box-shadow:none!important;padding-inline:8px;padding-top:var(--safe-top,0px)}
-.collab-ui-root:not(.collab-ui-sully) .collab-ui-header button{color:var(--collab-ink)!important}
-.collab-ui-root:not(.collab-ui-sully) .collab-header-identity{justify-content:flex-start!important;gap:9px!important}
-.collab-ui-root:not(.collab-ui-sully) .collab-header-avatar{display:none}
-.collab-ui-root:not(.collab-ui-sully) .collab-brand-mark{display:grid;width:27px;height:27px;flex:none;place-items:center;border-radius:9px;background:var(--collab-accent);color:#fff;font-size:14px;font-weight:700}
-.collab-ui-root:not(.collab-ui-sully) .collab-brand-label{display:inline;font-size:14px;font-weight:650;color:var(--collab-ink)}
-.collab-ui-root:not(.collab-ui-sully) .collab-session-title{font-size:14px;font-weight:650;color:var(--collab-ink)}
-.collab-ui-root:not(.collab-ui-sully) .collab-session-title:before{content:none}
-.collab-ui-root:not(.collab-ui-sully) .collab-session-dot{display:none}
-.collab-ui-root:not(.collab-ui-sully) .collab-header-meta{font-size:9px;color:var(--collab-muted)!important}
-.collab-ui-root:not(.collab-ui-sully) .collab-ui-thread{padding-top:22px;background:var(--collab-bg)}
-.collab-ui-root:not(.collab-ui-sully) .collab-mode-picker{background:var(--collab-bg);color:var(--collab-ink);padding-top:44px}
-.collab-ui-root:not(.collab-ui-sully) .collab-mode-hero{gap:13px}
-.collab-ui-root:not(.collab-ui-sully) .collab-mode-avatar{display:none}
-.collab-ui-root:not(.collab-ui-sully) .collab-mode-brand{display:grid;width:48px;height:48px;flex:none;place-items:center;border-radius:15px;background:var(--collab-accent);color:#fff;font-size:23px;font-weight:700}
-.collab-ui-root:not(.collab-ui-sully) .collab-mode-kicker{display:none}
-.collab-ui-root:not(.collab-ui-sully) .collab-mode-brand-title{display:inline;color:var(--collab-ink)}
-.collab-ui-root:not(.collab-ui-sully) .collab-mode-role-title{display:block;margin-top:2px;color:var(--collab-ink);font-size:24px;font-weight:650}
-.collab-ui-root:not(.collab-ui-sully) .collab-mode-subtitle{color:var(--collab-muted)!important;font-size:12px}
-.collab-ui-root:not(.collab-ui-sully) .collab-mode-explanation{border-color:color-mix(in srgb,var(--collab-accent) 35%,transparent);color:var(--collab-ink)}
-.collab-ui-root:not(.collab-ui-sully) .collab-mode-explanation p,.collab-ui-root:not(.collab-ui-sully) .collab-mode-explanation dt{color:var(--collab-ink)!important}
-.collab-ui-root:not(.collab-ui-sully) .collab-mode-explanation dd{color:var(--collab-muted)!important}
-.collab-ui-root:not(.collab-ui-sully) .collab-mode-options{border-color:var(--collab-line);margin-top:42px}
-.collab-ui-root:not(.collab-ui-sully) .collab-mode-option{border-color:var(--collab-line)!important}
-.collab-ui-root:not(.collab-ui-sully) .collab-mode-option-title{color:var(--collab-ink)!important}
-.collab-ui-root:not(.collab-ui-sully) .collab-mode-option-description{color:var(--collab-muted)!important}
-.collab-ui-root:not(.collab-ui-sully) .collab-mode-footnote{color:var(--collab-muted)!important}
-.collab-ui-root:not(.collab-ui-sully) .collab-message-row{width:min(100%,760px);max-width:100%;min-width:0;margin-inline:auto;align-items:flex-start;padding:10px 18px;gap:12px;box-sizing:border-box}
-.collab-ui-root:not(.collab-ui-sully) .collab-message-avatar{display:none}
-.collab-ui-root:not(.collab-ui-sully) .collab-assistant-mark{display:grid;width:25px;height:25px;flex:none;place-items:center;margin-top:2px;border-radius:8px;background:var(--collab-accent);color:#fff;font-size:13px;font-weight:700}
-.collab-ui-root:not(.collab-ui-sully) .collab-message-row-user{justify-content:flex-start;flex-direction:row-reverse}
-.collab-ui-root:not(.collab-ui-sully) .collab-message-stack{min-width:0;max-width:85%}
-.collab-ui-root:not(.collab-ui-sully) .collab-message-bubble{box-shadow:none!important;border:0!important;font-size:15px;line-height:1.75}
-.collab-ui-root:not(.collab-ui-sully) .collab-message-bubble-assistant{background:transparent!important;color:var(--collab-ink)!important;padding:1px 0!important;border-radius:0!important}
-.collab-ui-root:not(.collab-ui-sully) .collab-message-bubble-user{background:var(--collab-user)!important;color:var(--collab-user-ink)!important;padding:10px 16px!important;border-radius:20px!important}
-.collab-ui-root:not(.collab-ui-sully) .collab-message-time{display:none}
-.collab-ui-root:not(.collab-ui-sully) .collab-message-system{background:color-mix(in srgb,var(--collab-ink) 6%,transparent)!important;color:var(--collab-muted)!important}
-.collab-ui-root:not(.collab-ui-sully) .collab-empty-avatar{display:none}
-.collab-ui-root:not(.collab-ui-sully) .collab-empty-brand{display:grid;width:48px;height:48px;place-items:center;border-radius:15px;background:var(--collab-accent);color:#fff;font-size:24px;font-weight:700;box-shadow:0 8px 26px color-mix(in srgb,var(--collab-accent) 22%,transparent)}
-.collab-ui-root:not(.collab-ui-sully) .collab-empty-state h2{color:var(--collab-ink)!important}
-.collab-ui-root:not(.collab-ui-sully) .collab-empty-state p{color:var(--collab-muted)!important}
-.collab-ui-root:not(.collab-ui-sully) .collab-empty-starter{border-color:var(--collab-line)!important;background:var(--collab-panel-solid)!important;color:var(--collab-ink)!important;box-shadow:none!important}
-.collab-ui-root:not(.collab-ui-sully) .collab-ui-composer{border-top:0!important;padding-top:8px}
-.collab-ui-root:not(.collab-ui-sully) .collab-composer-tools,.collab-ui-root:not(.collab-ui-sully) .collab-composer-field{width:min(100%,760px);margin-inline:auto}
-.collab-ui-root:not(.collab-ui-sully) .collab-composer-field{background:var(--collab-panel-solid)!important;border-color:var(--collab-line)!important;box-shadow:0 5px 22px rgba(20,28,45,.08)!important}
-.collab-ui-root:not(.collab-ui-sully) .collab-composer-field textarea{color:var(--collab-ink)!important}
-.collab-ui-root:not(.collab-ui-sully) .collab-primary-action{background:var(--collab-accent)!important;color:#fff!important}
-.collab-ui-root:not(.collab-ui-sully) .collab-accent-chip{background:color-mix(in srgb,var(--collab-accent) 11%,var(--collab-panel-solid))!important;color:var(--collab-accent)!important}
-.collab-ui-gpt .collab-brand-mark,.collab-ui-gpt .collab-empty-brand{background:#000;border-radius:50%}
-.collab-ui-gpt .collab-mode-brand{background:#000;border-radius:50%}
-.collab-ui-gpt .collab-mode-option-icon{background:#f4f4f4!important;color:#111!important;border-radius:50%!important}
-.collab-ui-gpt .collab-assistant-mark{background:#000;border-radius:50%}
-.collab-ui-gpt .collab-composer-field{border-radius:24px!important;box-shadow:0 2px 10px rgba(0,0,0,.08)!important}
-.collab-ui-claude .collab-brand-mark,.collab-ui-claude .collab-empty-brand,.collab-ui-claude .collab-assistant-mark{background:transparent;color:#c75f3c;font-size:20px}
-.collab-ui-claude .collab-mode-brand{background:transparent;color:#c75f3c;font-size:29px}
-.collab-ui-claude .collab-mode-brand-title,.collab-ui-claude .collab-mode-explanation>p{font-family:Georgia,'Times New Roman',serif}
-.collab-ui-claude .collab-mode-option-icon{background:#eee9df!important;color:#b95e41!important;border-radius:14px!important}
-.collab-ui-claude .collab-empty-state h2{font-family:Georgia,'Times New Roman',serif;font-weight:500;font-size:25px}
-.collab-ui-claude .collab-message-bubble-assistant{font-family:Georgia,'Times New Roman',serif;font-size:15.5px}
-.collab-ui-claude .collab-composer-field{border-radius:16px!important;box-shadow:0 3px 14px rgba(74,61,49,.07)!important}
-.collab-ui-gemini .collab-brand-mark,.collab-ui-gemini .collab-empty-brand,.collab-ui-gemini .collab-assistant-mark{background:linear-gradient(135deg,#3f7ee8,#9c59d1)}
-.collab-ui-gemini .collab-mode-brand{background:linear-gradient(135deg,#3f7ee8,#9c59d1)}
-.collab-ui-gemini .collab-mode-avatar{display:block;width:31px;height:31px;border-radius:11px;margin-left:-22px;margin-top:38px;z-index:1;border:3px solid #fff}
-.collab-ui-gemini .collab-mode-option-icon{background:#eef3ff!important;color:#4975df!important}
-.collab-ui-gemini .collab-header-avatar{display:block;width:25px;height:25px;border-radius:9px;order:2}
-.collab-ui-gemini .collab-message-avatar-assistant{display:block;width:27px;height:27px;border-radius:9px;order:-1}
-.collab-ui-gemini .collab-message-row-assistant .collab-assistant-mark{display:none}
-.collab-ui-gemini .collab-empty-companion{display:block;position:absolute;width:32px;height:32px;border-radius:11px;right:-8px;bottom:-7px;border:3px solid #fff;object-fit:cover}
-.collab-ui-gemini .collab-empty-brand-wrap{position:relative}
-.collab-ui-gemini .collab-empty-state h2{background:linear-gradient(90deg,#3576df,#8f55c8);-webkit-background-clip:text;background-clip:text;color:transparent!important}
-.collab-ui-kimi .collab-brand-mark,.collab-ui-kimi .collab-empty-brand,.collab-ui-kimi .collab-assistant-mark{background:#111936;color:#fff;border-radius:11px}
-.collab-ui-kimi .collab-mode-brand{background:#111936;border-radius:14px}
-.collab-ui-kimi .collab-mode-option{margin:8px 0;padding:18px 15px!important;border:1px solid var(--collab-line)!important;border-radius:17px;background:#fff}
-.collab-ui-kimi .collab-mode-options{border:0!important}
-.collab-ui-kimi .collab-mode-option-icon{background:#eef2ff!important;color:#2864ff!important}
-.collab-ui-kimi .collab-message-row-assistant{margin-top:2px;margin-bottom:2px}
-.collab-ui-kimi .collab-message-bubble-assistant{background:#fff!important;border:1px solid var(--collab-line)!important;border-radius:16px!important;padding:13px 15px!important}
-.collab-ui-kimi .collab-composer-field{border-radius:18px!important;border-color:#dfe4ee!important}
-.collab-ui-deepseek .collab-brand-mark,.collab-ui-deepseek .collab-empty-brand,.collab-ui-deepseek .collab-assistant-mark{background:#4d6bfe;border-radius:10px}
-.collab-ui-deepseek .collab-mode-brand{background:#4d6bfe;border-radius:12px}
-.collab-ui-deepseek .collab-mode-option{margin:7px 0;padding:18px 14px!important;border:1px solid var(--collab-line)!important;border-radius:14px;background:#fff}
-.collab-ui-deepseek .collab-mode-options{border:0!important}
-.collab-ui-deepseek .collab-mode-option-icon{background:#edf1ff!important;color:#4d6bfe!important}
-.collab-ui-deepseek .collab-message-bubble-assistant{background:#fff!important;border:1px solid var(--collab-line)!important;border-radius:14px!important;padding:13px 15px!important}
-.collab-ui-deepseek .collab-composer-field{border-radius:14px!important}
-.collab-brand-mark,.collab-brand-label,.collab-assistant-mark,.collab-empty-brand,.collab-mode-brand,.collab-mode-brand-title,.collab-empty-companion{display:none!important}
-.collab-ui-root.collab-avatar-none .collab-message-avatar,.collab-ui-root.collab-avatar-none .collab-header-avatar,.collab-ui-root.collab-avatar-none .collab-mode-avatar,.collab-ui-root.collab-avatar-none .collab-empty-avatar{display:none!important}
-.collab-ui-root.collab-avatar-user .collab-message-avatar-assistant,.collab-ui-root.collab-avatar-user .collab-header-avatar,.collab-ui-root.collab-avatar-user .collab-mode-avatar,.collab-ui-root.collab-avatar-user .collab-empty-avatar{display:none!important}
-.collab-ui-root.collab-avatar-character .collab-message-avatar-user{display:none!important}
-.collab-ui-root.collab-avatar-both .collab-message-avatar,.collab-ui-root.collab-avatar-user .collab-message-avatar-user,.collab-ui-root.collab-avatar-character .collab-message-avatar-assistant,.collab-ui-root.collab-avatar-character .collab-header-avatar,.collab-ui-root.collab-avatar-character .collab-mode-avatar,.collab-ui-root.collab-avatar-character .collab-empty-avatar,.collab-ui-root.collab-avatar-both .collab-header-avatar,.collab-ui-root.collab-avatar-both .collab-mode-avatar,.collab-ui-root.collab-avatar-both .collab-empty-avatar{display:block!important}
-.collab-avatar-style-circle .collab-message-avatar,.collab-avatar-style-circle .collab-header-avatar,.collab-avatar-style-circle .collab-mode-avatar,.collab-avatar-style-circle .collab-empty-avatar{border-radius:999px!important}
-.collab-avatar-style-rounded .collab-message-avatar,.collab-avatar-style-rounded .collab-header-avatar{border-radius:9px!important}
-.collab-avatar-style-rounded .collab-mode-avatar,.collab-avatar-style-rounded .collab-empty-avatar{border-radius:18px!important}
-.collab-avatar-style-portrait .collab-message-avatar{width:38px!important;height:48px!important;border-radius:12px!important}
-.collab-avatar-style-portrait .collab-header-avatar{width:29px!important;height:36px!important;border-radius:9px!important}
-.collab-avatar-style-portrait .collab-mode-avatar{width:54px!important;height:68px!important;border-radius:16px!important}
-.collab-avatar-style-portrait .collab-empty-avatar{width:68px!important;height:86px!important;border-radius:20px!important}
-.collab-message-row{width:100%;max-width:100%;min-width:0;box-sizing:border-box}
-.collab-message-stack{min-width:0}
-.collab-message-bubble{min-width:0;max-width:100%;box-sizing:border-box;overflow-wrap:anywhere}
-`;
 
 const shortPreview = (value: string, max = 52): string => {
   const compact = value.replace(/\s+/g, ' ').trim();
@@ -589,93 +465,234 @@ const ModePicker: React.FC<{
   </div>
 );
 
+const useOptionalOS = () => {
+  try {
+    return useOS();
+  } catch {
+    return null;
+  }
+};
+
+const OptionalOSFallback: React.FC<{
+  chatApi: APIConfig;
+  apiPresets: ApiPreset[];
+  availableModels: string[];
+  characters: CharacterProfile[];
+  notify: (message: string, type?: 'success' | 'error' | 'info') => void;
+  children: React.ReactNode;
+}> = ({ chatApi, apiPresets, availableModels, characters, notify, children }) => {
+  const existingOS = useOptionalOS();
+  const [localPresets, setLocalPresets] = useState<ApiPreset[]>(apiPresets);
+  useEffect(() => { setLocalPresets(apiPresets); }, [apiPresets]);
+  const fallbackContext = useMemo(() => ({
+    apiConfig: chatApi,
+    apiPresets: localPresets,
+    availableModels,
+    characters,
+    memoryPalaceConfig: { lightLLM: { baseUrl: '', apiKey: '', model: '' } },
+    saveModels: () => {},
+    addToast: (msg: string, type?: 'success' | 'error' | 'info') => notify(msg, type),
+    addApiPreset: (name: string, config: APIConfig, group?: string) => {
+      const created = normalizeApiPreset({ id: collaborationId('preset'), name, config, group: group?.trim() });
+      setLocalPresets(prev => [...prev, created]);
+      return created;
+    },
+    updateApiPreset: (id: string, name: string, config: APIConfig, group?: string) => {
+      setLocalPresets(prev => prev.map(p => (p.id === id ? normalizeApiPreset({ ...p, name, config, group }) : p)));
+    },
+    removeApiPreset: (id: string) => {
+      setLocalPresets(prev => prev.filter(p => p.id !== id));
+    },
+  }), [availableModels, characters, chatApi, localPresets, notify]);
+
+  if (existingOS) return <>{children}</>;
+  return <OSPreviewProvider value={fallbackContext as any}>{children}</OSPreviewProvider>;
+};
+
 const ApiSettingsPanel: React.FC<{
   settings: CollaborationSettings;
+  initialMode: CollaborationMode;
   character: CharacterProfile;
+  characters: CharacterProfile[];
   user: UserProfile;
   chatCollaborationEnabled: boolean;
   chatApi: APIConfig;
   apiPresets: ApiPreset[];
   availableModels: string[];
+  notify: (message: string, type?: 'success' | 'error' | 'info') => void;
   onToggleChatCollaboration: (enabled: boolean) => void;
-  onSave: (settings: CollaborationSettings) => Promise<void>;
+  onPreviewTheme: (theme: CollaborationUiTheme) => void;
+  onAppearanceApplied: (appearance: CollaborationAppearance) => void;
+  onSave: (settings: CollaborationSettings, options?: { silent?: boolean }) => Promise<void>;
   onClose: () => void;
-}> = ({ settings, character, user, chatCollaborationEnabled, chatApi, apiPresets, availableModels, onToggleChatCollaboration, onSave, onClose }) => {
+}> = ({
+  settings,
+  initialMode,
+  character,
+  characters,
+  user,
+  chatCollaborationEnabled,
+  chatApi,
+  apiPresets,
+  availableModels,
+  notify,
+  onToggleChatCollaboration,
+  onPreviewTheme,
+  onAppearanceApplied,
+  onSave,
+  onClose,
+}) => {
   const [draft, setDraft] = useState<CollaborationSettings>(() => ({
     ...settings,
     immersive: { ...settings.immersive },
     focused: { ...settings.focused },
   }));
-  const [mode, setMode] = useState<CollaborationMode>('immersive');
-  const [saving, setSaving] = useState(false);
-  const [modelOptions, setModelOptions] = useState<Record<CollaborationMode, string[]>>(() => ({
-    immersive: collaborationProfileMatches(settings.immersive, chatApi) ? availableModels : [],
-    focused: collaborationProfileMatches(settings.focused, chatApi) ? availableModels : [],
-  }));
-  const [modelStatus, setModelStatus] = useState<Record<CollaborationMode, string>>({ immersive: '', focused: '' });
-  const [fetchingMode, setFetchingMode] = useState<CollaborationMode | null>(null);
+  const [beautyOpen, setBeautyOpen] = useState(false);
+  const [mode, setMode] = useState<CollaborationMode>(initialMode);
+  const [autoSaveNote, setAutoSaveNote] = useState('');
+  const latestDraftRef = useRef<CollaborationSettings>(draft);
+  latestDraftRef.current = draft;
+  const latestOnSaveRef = useRef(onSave);
+  latestOnSaveRef.current = onSave;
+  const cssDirtyRef = useRef(false);
+  const cssSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // 外部预设或全局连接刷新时，同步已关联模式的最新快照（不打断正在输入的自定义 CSS）
+  useEffect(() => {
+    setDraft(prev => {
+      const next: CollaborationSettings = {
+        ...prev,
+        immersive: settings.immersive,
+        focused: settings.focused,
+      };
+      latestDraftRef.current = next;
+      return next;
+    });
+  }, [settings.immersive, settings.focused]);
+
+  const cssValidation = useMemo(() => validateCollaborationCss(draft.customCss || ''), [draft.customCss]);
   const profile = draft[mode];
-  const selectableModels = Array.from(new Set([profile.model, ...modelOptions[mode]].filter(Boolean)));
   const previewAvatar = user.perCharAvatars?.[character.id] || user.avatar || character.avatar;
 
-  const patchProfile = (patch: Partial<CollaborationApiProfile>, detach = false) => {
-    setDraft(previous => ({
+  const persistSnapshot = useCallback((nextDraft: CollaborationSettings, note = '已自动保存') => {
+    const stamped: CollaborationSettings = { ...nextDraft, id: 'main', updatedAt: Date.now() };
+    latestDraftRef.current = stamped;
+    setAutoSaveNote(note);
+    void latestOnSaveRef.current(stamped, { silent: true });
+  }, []);
+
+  const commitDraftChange = useCallback(
+    (updater: (previous: CollaborationSettings) => CollaborationSettings, note = '已自动保存') => {
+      const next = updater(latestDraftRef.current);
+      const stamped: CollaborationSettings = { ...next, id: 'main', updatedAt: Date.now() };
+      latestDraftRef.current = stamped;
+      setDraft(stamped);
+      setAutoSaveNote(note);
+      void latestOnSaveRef.current(stamped, { silent: true });
+    },
+    [],
+  );
+
+  const flushCssIfValid = useCallback((cssText: string) => {
+    if (cssSaveTimerRef.current) {
+      clearTimeout(cssSaveTimerRef.current);
+      cssSaveTimerRef.current = null;
+    }
+    if (!cssDirtyRef.current) return;
+    const check = validateCollaborationCss(cssText);
+    if (!check.isValid) return;
+    cssDirtyRef.current = false;
+    persistSnapshot({ ...latestDraftRef.current, customCss: cssText });
+  }, [persistSnapshot]);
+
+  useEffect(() => () => {
+    if (cssSaveTimerRef.current) {
+      clearTimeout(cssSaveTimerRef.current);
+      cssSaveTimerRef.current = null;
+    }
+    if (cssDirtyRef.current) {
+      const cssText = latestDraftRef.current.customCss || '';
+      if (validateCollaborationCss(cssText).isValid) {
+        cssDirtyRef.current = false;
+        const stamped: CollaborationSettings = { ...latestDraftRef.current, id: 'main', updatedAt: Date.now() };
+        void latestOnSaveRef.current(stamped, { silent: true });
+      }
+    }
+  }, []);
+
+  const handleClose = () => {
+    flushCssIfValid(latestDraftRef.current.customCss || '');
+    onClose();
+  };
+
+  const handleCssChange = (customCss: string) => {
+    cssDirtyRef.current = true;
+    setDraft(previous => {
+      const next = { ...previous, customCss };
+      latestDraftRef.current = next;
+      return next;
+    });
+    if (cssSaveTimerRef.current) clearTimeout(cssSaveTimerRef.current);
+    cssSaveTimerRef.current = setTimeout(() => {
+      cssSaveTimerRef.current = null;
+      flushCssIfValid(customCss);
+    }, 500);
+  };
+
+  const handleCommitSlot = (targetMode: CollaborationMode, nextSlot: DialogueApiConfig | undefined) => {
+    commitDraftChange(previous => ({
+      ...previous,
+      [targetMode]: collaborationProfileFromSlot(nextSlot, previous[targetMode], chatApi, apiPresets),
+    }));
+  };
+
+  const patchProfileImmediate = (patch: Partial<CollaborationApiProfile>) => {
+    commitDraftChange(previous => ({
       ...previous,
       [mode]: {
         ...previous[mode],
         ...patch,
-        ...(detach ? { source: 'custom' as const, sourceId: undefined, sourceName: '协同专用配置' } : {}),
       },
     }));
   };
 
-  const useSavedConnection = (config: APIConfig, source: 'chat' | 'preset', name: string, sourceId?: string) => {
-    const next = collaborationProfileFromApi(config, source, name, sourceId);
-    setDraft(previous => ({ ...previous, [mode]: next }));
-    setModelOptions(previous => ({
-      ...previous,
-      [mode]: source === 'chat' ? availableModels : [],
-    }));
-    setModelStatus(previous => ({ ...previous, [mode]: `已载入「${name}」` }));
-  };
-
-  const fetchModels = async () => {
-    setFetchingMode(mode);
-    setModelStatus(previous => ({ ...previous, [mode]: '正在拉取模型…' }));
-    try {
-      const models = await fetchCollaborationModels(profile);
-      setModelOptions(previous => ({ ...previous, [mode]: models }));
-      setModelStatus(previous => ({ ...previous, [mode]: `获取到 ${models.length} 个模型，点列表即可选择` }));
-    } catch (error: any) {
-      setModelStatus(previous => ({ ...previous, [mode]: `拉取失败：${error?.message || '未知错误'}` }));
-    } finally {
-      setFetchingMode(null);
-    }
-  };
-
-  const save = async () => {
-    setSaving(true);
-    try {
-      await onSave({ ...draft, id: 'main', updatedAt: Date.now() });
-      onClose();
-    } finally {
-      setSaving(false);
-    }
+  const copyModeToPeer = () => {
+    const peerMode: CollaborationMode = mode === 'immersive' ? 'focused' : 'immersive';
+    commitDraftChange(
+      previous => ({
+        ...previous,
+        [peerMode]: { ...previous[mode] },
+      }),
+      `已复制到${MODE_LABELS[peerMode]}`,
+    );
+    notify(`已将当前连接配置复制到${MODE_LABELS[peerMode]}`, 'success');
   };
 
   return (
     <div className="collab-settings-panel absolute inset-0 z-50 flex flex-col bg-[#f7f8fb] animate-[collabFade_.18s_ease-out]">
+      {beautyOpen && (
+        <CollaborationBeautyLibrary
+          draft={draft}
+          onClose={() => setBeautyOpen(false)}
+          onApplied={appearance => {
+            cssDirtyRef.current = false;
+            commitDraftChange(previous => ({ ...previous, ...appearance }));
+            onAppearanceApplied(appearance);
+            onPreviewTheme(appearance.uiTheme);
+          }}
+        />
+      )}
       <header className="collab-safe-header flex h-16 shrink-0 items-center border-b border-slate-200/80 bg-white/90 px-3 backdrop-blur-xl">
-        <button type="button" onClick={onClose} className="grid h-10 w-10 place-items-center rounded-full text-slate-600 active:bg-slate-100" aria-label="返回">
+        <button type="button" onClick={handleClose} className="grid h-10 w-10 place-items-center rounded-full text-slate-600 active:bg-slate-100" aria-label="返回">
           <ArrowLeft size={22} />
         </button>
         <div className="min-w-0 flex-1 px-2">
           <h2 className="text-[15px] font-semibold text-slate-800">协同设置</h2>
-          <p className="text-[10px] text-slate-400">界面与聊天感知全局生效；API 按协同模式独立配置</p>
+          <p className="text-[10px] text-slate-400">界面与聊天感知全局生效；API 按协同模式独立配置 · 自动保存</p>
         </div>
-        <button type="button" onClick={save} disabled={saving} className="rounded-full bg-slate-900 px-4 py-2 text-xs font-semibold text-white disabled:opacity-50">
-          {saving ? '保存中' : '保存'}
-        </button>
+        <span className="rounded-full bg-slate-100 px-3 py-1.5 text-[11px] font-medium text-slate-500">
+          {autoSaveNote || '自动保存'}
+        </span>
       </header>
 
       <div className="border-b border-slate-200/70 bg-white px-5 pt-3">
@@ -695,6 +712,83 @@ const ApiSettingsPanel: React.FC<{
 
       <div className="flex-1 overflow-y-auto px-5 py-6">
         <div className="mx-auto max-w-xl space-y-6">
+          <section className="rounded-2xl border border-slate-200/80 bg-white p-4 space-y-4">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <h3 className="text-xs font-semibold text-slate-700">{MODE_LABELS[mode]} · API 连接</h3>
+                <p className="mt-0.5 text-[10px] text-slate-400">每个模式只保存自己的选择，不会修改 ChatApp、见面或通用 API 预设</p>
+              </div>
+              <span className="max-w-[45%] truncate text-[10px] font-medium text-indigo-500">
+                {profile.source === 'chat' ? '跟随当前聊天 API' : (profile.sourceName || '协同专用配置')}
+              </span>
+            </div>
+
+            <OptionalOSFallback
+              chatApi={chatApi}
+              apiPresets={apiPresets}
+              availableModels={availableModels}
+              characters={characters}
+              notify={notify}
+            >
+              <ApiSlotEditor
+                key={mode}
+                slotName="协同工作"
+                value={collaborationProfileToSlot(profile)}
+                onCommit={(nextSlot) => handleCommitSlot(mode, nextSlot)}
+                followButtonLabel="跟随当前聊天 API"
+                followSummary={describeDialogueApi(chatApi, apiPresets)}
+                helperText={`${MODE_LABELS[mode]}独立记录连接选择；未单独设置时自动跟随当前 ChatApp 使用的对话 API。`}
+                meta={{
+                  appId: 'collaboration',
+                  appName: '协同工作',
+                  charId: character.id,
+                  charName: character.name,
+                }}
+              />
+            </OptionalOSFallback>
+
+            <div className="border-t border-slate-100 pt-4 space-y-3">
+              <div className="grid grid-cols-2 gap-4">
+                <label className="block">
+                  <span className="mb-2 block text-xs font-semibold text-slate-500">协同回复温度</span>
+                  <input
+                    type="number"
+                    min="0"
+                    max="2"
+                    step="0.05"
+                    value={profile.temperature}
+                    onChange={event => {
+                      const parsed = Number(event.target.value);
+                      if (Number.isFinite(parsed)) {
+                        patchProfileImmediate({ temperature: Math.max(0, Math.min(2, parsed)) });
+                      }
+                    }}
+                    className="w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-800 outline-none focus:border-slate-400"
+                  />
+                </label>
+                <label className="flex items-end">
+                  <button
+                    type="button"
+                    onClick={() => patchProfileImmediate({ stream: !profile.stream })}
+                    className="flex h-[46px] w-full items-center justify-between rounded-2xl border border-slate-200 bg-white px-4 text-sm text-slate-600"
+                  >
+                    流式输出
+                    <span className={`grid h-5 w-5 place-items-center rounded-md ${profile.stream ? 'bg-slate-900 text-white' : 'bg-slate-100 text-transparent'}`}>
+                      <Check size={13} weight="bold" />
+                    </span>
+                  </button>
+                </label>
+              </div>
+              <button
+                type="button"
+                onClick={copyModeToPeer}
+                className="text-xs font-medium text-indigo-600 active:opacity-75"
+              >
+                将此配置复制到{mode === 'immersive' ? '中度协同' : '沉浸式协同'}
+              </button>
+            </div>
+          </section>
+
           <section>
             <div className="mb-3">
               <h3 className="text-xs font-semibold text-slate-600">协同界面</h3>
@@ -704,7 +798,16 @@ const ApiSettingsPanel: React.FC<{
               {COLLABORATION_UI_THEMES.map(item => {
                 const active = draft.uiTheme === item.id;
                 return (
-                  <button key={item.id} type="button" onClick={() => setDraft(previous => ({ ...previous, uiTheme: item.id }))} className={`rounded-2xl border px-3 py-3 text-left transition-all active:scale-[.98] ${active ? 'border-slate-800 bg-white shadow-sm' : 'border-slate-200 bg-white/65'}`}>
+                  <button
+                    key={item.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => {
+                      commitDraftChange(previous => ({ ...previous, uiTheme: item.id }));
+                      onPreviewTheme(item.id);
+                    }}
+                    className={`rounded-2xl border px-3 py-3 text-left transition-all active:scale-[.98] ${active ? 'collab-theme-selected border-slate-800 bg-white shadow-sm' : 'border-slate-200 bg-white/65'}`}
+                  >
                     <span className="mb-2.5 flex gap-1">
                       {item.swatches.map(color => <span key={color} className="h-4 flex-1 rounded-full border border-black/5" style={{ background: color }} />)}
                     </span>
@@ -720,6 +823,48 @@ const ApiSettingsPanel: React.FC<{
                 );
               })}
             </div>
+          </section>
+
+          <section>
+            <div className="mb-3 flex items-center justify-between gap-3">
+              <div>
+                <h3 className="text-xs font-semibold text-slate-600">自定义 CSS</h3>
+                <p className="mt-0.5 text-[10px] leading-5 text-slate-400">叠加在所选风格之上，合法后自动保存应用。设置页保留官方样式，方便修改和恢复。</p>
+              </div>
+              <button
+                type="button"
+                disabled={!draft.customCss}
+                onClick={() => {
+                  cssDirtyRef.current = false;
+                  if (cssSaveTimerRef.current) {
+                    clearTimeout(cssSaveTimerRef.current);
+                    cssSaveTimerRef.current = null;
+                  }
+                  commitDraftChange(previous => ({ ...previous, customCss: '' }));
+                }}
+                className="shrink-0 text-xs text-slate-500 disabled:opacity-35"
+              >
+                清空 CSS
+              </button>
+            </div>
+            <button type="button" onClick={() => setBeautyOpen(true)} className="mb-3 w-full rounded-2xl border border-slate-200 bg-white p-3 text-left text-sm text-slate-700">装扮收藏与分享 <span className="float-right">›</span><small className="mt-1 block text-slate-400">{packageHas('beautySubmission') ? '保存多套样式、切换、投稿或用分享码领取' : '保存多套样式、切换或用分享码领取'}</small></button>
+            <CssCodeEditor
+              aria-label="协同自定义 CSS"
+              aria-invalid={!cssValidation.isValid}
+              aria-describedby="collab-css-help"
+              spellCheck={false}
+              value={draft.customCss || ''}
+              onChange={handleCssChange}
+              placeholder={COLLABORATION_CSS_EXAMPLE}
+              className="collab-css-editor min-h-48 w-full resize-y rounded-2xl border border-slate-200 bg-white p-3 font-mono text-xs leading-6 text-slate-700 outline-none"
+            />
+            <p id="collab-css-help" className="mt-2 text-[10px] leading-5 text-slate-400">选择器以 .collab-ui-root 开头，只修改协同窗口。可覆盖 --collab-bg、--collab-ink、--collab-accent 等颜色变量。</p>
+            {!cssValidation.isValid && <p role="alert" className="mt-2 text-[11px] leading-5 text-rose-600">{cssValidation.errors.join('；')}</p>}
+            <details className="mt-2 text-[10px] leading-5 text-slate-500">
+              <summary className="cursor-pointer">查看示例和常用选择器</summary>
+              <pre className="mt-2 overflow-x-auto whitespace-pre-wrap rounded-xl bg-slate-100 p-3">{COLLABORATION_CSS_EXAMPLE}</pre>
+              <p className="mt-2">顶栏 .collab-ui-header · 输入区 .collab-ui-composer · 用户气泡 .collab-message-bubble-user · 角色气泡 .collab-message-bubble-assistant</p>
+            </details>
           </section>
 
           <section>
@@ -741,7 +886,7 @@ const ApiSettingsPanel: React.FC<{
                     <button
                       key={value}
                       type="button"
-                      onClick={() => setDraft(previous => ({ ...previous, avatarMode: value }))}
+                      onClick={() => commitDraftChange(previous => ({ ...previous, avatarMode: value }))}
                       className={`min-w-0 px-1 py-3 text-[10px] font-semibold transition-colors ${active ? 'bg-slate-900 text-white' : 'text-slate-500 active:bg-slate-50'}`}
                     >
                       {label}
@@ -761,7 +906,7 @@ const ApiSettingsPanel: React.FC<{
                       key={value}
                       type="button"
                       disabled={(draft.avatarMode || 'theme') === 'none'}
-                      onClick={() => setDraft(previous => ({ ...previous, avatarStyle: value }))}
+                      onClick={() => commitDraftChange(previous => ({ ...previous, avatarStyle: value }))}
                       className={`flex min-h-[76px] flex-col items-center justify-center gap-1.5 bg-white py-2 transition-colors disabled:opacity-35 ${active ? 'text-slate-900' : 'text-slate-400 active:bg-slate-50'}`}
                     >
                       <span className={`overflow-hidden ring-2 ${size} ${radius} ${active ? 'ring-slate-800' : 'ring-slate-200'}`}>
@@ -788,7 +933,7 @@ const ApiSettingsPanel: React.FC<{
                   <button
                     key={option.value}
                     type="button"
-                    onClick={() => setDraft(previous => ({ ...previous, recentChatContextCount: option.value }))}
+                    onClick={() => commitDraftChange(previous => ({ ...previous, recentChatContextCount: option.value }))}
                     className={`rounded-xl px-2 py-3 text-center transition-colors ${active ? 'bg-slate-900 text-white shadow-sm' : 'text-slate-600 active:bg-slate-50'}`}
                   >
                     <span className="block text-[11px] font-semibold">{option.label}</span>
@@ -815,119 +960,10 @@ const ApiSettingsPanel: React.FC<{
                 <span className="mt-1 block text-[10px] leading-relaxed text-slate-500">开启后，角色会知道可以引导你从 ChatApp 加号页进入协同工作，也能读取、发送文件柜里已有的文件。不会向普通聊天注入制作规则，也不能在那里干活。</span>
               </span>
               <span className={`relative h-6 w-11 shrink-0 rounded-full transition-colors ${chatCollaborationEnabled ? 'bg-indigo-600' : 'bg-slate-200'}`}>
-                <span className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow-sm transition-transform ${chatCollaborationEnabled ? 'translate-x-[22px]' : 'translate-x-0.5'}`} />
+                <span className={`collab-switch-thumb absolute top-0.5 h-5 w-5 rounded-full bg-white shadow-sm transition-transform ${chatCollaborationEnabled ? 'translate-x-[22px]' : 'translate-x-0.5'}`} />
               </span>
             </button>
           </section>
-
-          <section>
-            <div className="mb-2 flex items-end justify-between gap-3">
-              <div>
-                <h3 className="text-xs font-semibold text-slate-600">使用已保存的连接</h3>
-                <p className="mt-0.5 text-[10px] text-slate-400">Key 会直接带入，不需要重新填写</p>
-              </div>
-              <span className="max-w-[45%] truncate text-[10px] font-medium text-indigo-500">{profile.sourceName || '协同专用配置'}</span>
-            </div>
-            <div className="max-h-56 overflow-y-auto border-y border-slate-200 bg-white">
-              <button
-                type="button"
-                onClick={() => useSavedConnection(chatApi, 'chat', '当前 ChatApp')}
-                className="flex w-full items-center gap-3 border-b border-slate-100 px-3 py-3 text-left active:bg-slate-50"
-              >
-                <span className={`grid h-8 w-8 shrink-0 place-items-center rounded-full ${profile.source === 'chat' ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-400'}`}>
-                  {profile.source === 'chat' ? <Check size={15} weight="bold" /> : <GearSix size={16} />}
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="block text-xs font-semibold text-slate-700">当前 ChatApp</span>
-                  <span className="mt-0.5 block truncate text-[10px] text-slate-400">{chatApi.model || '尚未选择模型'} · {chatApi.baseUrl || '尚未配置连接'}</span>
-                </span>
-              </button>
-              {apiPresets.map(preset => {
-                const active = profile.source === 'preset' && profile.sourceId === preset.id;
-                return (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    onClick={() => useSavedConnection(preset.config, 'preset', preset.name, preset.id)}
-                    className="flex w-full items-center gap-3 border-b border-slate-100 px-3 py-3 text-left last:border-b-0 active:bg-slate-50"
-                  >
-                    <span className={`grid h-8 w-8 shrink-0 place-items-center rounded-full ${active ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-400'}`}>
-                      {active ? <Check size={15} weight="bold" /> : <Briefcase size={15} />}
-                    </span>
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-xs font-semibold text-slate-700">{preset.name}</span>
-                      <span className="mt-0.5 block truncate text-[10px] text-slate-400">{preset.config.model || '尚未选择模型'} · {preset.config.baseUrl || '尚未配置连接'}</span>
-                    </span>
-                  </button>
-                );
-              })}
-              {apiPresets.length === 0 && <p className="px-4 py-3 text-[10px] leading-relaxed text-slate-400">其它连接可以先在「设置 → API 预设」保存，之后会出现在这里。</p>}
-            </div>
-          </section>
-
-          <section className="border-t border-slate-200 pt-5">
-            <div className="mb-2 flex items-center justify-between gap-3">
-              <label htmlFor={`collaboration-model-${mode}`} className="text-xs font-semibold text-slate-600">这个模式使用的模型</label>
-              <button type="button" onClick={fetchModels} disabled={fetchingMode !== null} className="flex items-center gap-1.5 text-[11px] font-semibold text-indigo-600 disabled:opacity-45">
-                {fetchingMode === mode && <SpinnerGap size={13} className="animate-spin" />}
-                {fetchingMode === mode ? '拉取中' : '拉取模型'}
-              </button>
-            </div>
-            <select
-              id={`collaboration-model-${mode}`}
-              aria-label={`${MODE_LABELS[mode]}模型`}
-              value={profile.model}
-              onChange={event => patchProfile({ model: event.target.value }, true)}
-              className="w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-800 outline-none focus:border-slate-400"
-            >
-              <option value="">请选择模型</option>
-              {selectableModels.map(modelId => <option key={modelId} value={modelId}>{modelId}</option>)}
-            </select>
-            <p className={`mt-2 min-h-4 text-[10px] ${modelStatus[mode].startsWith('拉取失败') ? 'text-rose-500' : 'text-slate-400'}`}>
-              {modelStatus[mode] || (profile.model ? `当前：${profile.model}` : '选择连接后可直接沿用其模型，或现场拉取列表。')}
-            </p>
-          </section>
-
-          <div className="grid grid-cols-2 gap-4">
-            <label className="block">
-              <span className="mb-2 block text-xs font-semibold text-slate-500">温度</span>
-              <input type="number" min="0" max="2" step="0.05" value={profile.temperature} onChange={event => patchProfile({ temperature: Number(event.target.value) })} className="w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-800 outline-none focus:border-slate-400" />
-            </label>
-            <label className="flex items-end">
-              <button type="button" onClick={() => patchProfile({ stream: !profile.stream })} className="flex h-[46px] w-full items-center justify-between rounded-2xl border border-slate-200 bg-white px-4 text-sm text-slate-600">
-                流式输出
-                <span className={`grid h-5 w-5 place-items-center rounded-md ${profile.stream ? 'bg-slate-900 text-white' : 'bg-slate-100 text-transparent'}`}><Check size={13} weight="bold" /></span>
-              </button>
-            </label>
-          </div>
-          <button
-            type="button"
-            onClick={() => setDraft(previous => ({ ...previous, [mode === 'immersive' ? 'focused' : 'immersive']: { ...profile } }))}
-            className="text-xs font-medium text-indigo-600"
-          >
-            将此配置复制到{mode === 'immersive' ? '中度协同' : '沉浸式协同'}
-          </button>
-
-          <details className="border-t border-slate-200 pt-5">
-            <summary className="cursor-pointer text-xs font-semibold text-slate-500">高级 · 手动填写连接</summary>
-            <div className="mt-4 space-y-4">
-              <label className="block">
-                <span className="mb-2 block text-xs font-semibold text-slate-500">API 地址</span>
-                <input value={profile.baseUrl} onChange={event => patchProfile({ baseUrl: event.target.value }, true)} placeholder="https://api.example.com/v1" className="w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-800 outline-none focus:border-slate-400" />
-              </label>
-              <label className="block">
-                <span className="mb-2 block text-xs font-semibold text-slate-500">API Key</span>
-                <input type="password" value={profile.apiKey} onChange={event => patchProfile({ apiKey: event.target.value }, true)} placeholder="sk-…（本地模型可留空）" className="w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-800 outline-none focus:border-slate-400" />
-              </label>
-              <label className="block">
-                <span className="mb-2 block text-xs font-semibold text-slate-500">手动模型名</span>
-                <input value={profile.model} onChange={event => patchProfile({ model: event.target.value }, true)} placeholder="仅在接口无法拉取模型时使用" className="w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-800 outline-none focus:border-slate-400" />
-              </label>
-            </div>
-          </details>
-          <p className="text-xs leading-relaxed text-slate-400">
-            每个模式只保存自己的选择，不会修改 ChatApp、见面或通用 API 预设。
-          </p>
         </div>
       </div>
     </div>
@@ -956,7 +992,7 @@ const AttachmentButton: React.FC<{
 
 const MakerStudio: React.FC<{
   activeKind?: CollaborationMakerKind;
-  onChoose: (kind: CollaborationMakerKind) => void;
+  onChoose: (kind?: CollaborationMakerKind) => void;
   onClose: () => void;
 }> = ({ activeKind, onChoose, onClose }) => (
   <div className="absolute inset-0 z-[70] flex flex-col bg-[#f7f8fb] animate-[collabFade_.18s_ease-out]">
@@ -967,9 +1003,10 @@ const MakerStudio: React.FC<{
     <div className="flex-1 overflow-y-auto px-5 pb-10 pt-7">
       <div className="mx-auto max-w-xl">
         <p className="text-[11px] font-semibold uppercase tracking-[.18em] text-slate-400">Beautification & Assets</p>
+        {activeKind && <button type="button" onClick={() => onChoose(undefined)} className="mt-3 flex items-center gap-2 rounded-full bg-white px-4 py-2 text-xs text-slate-600"><X size={14} />取消制作，回到普通协同</button>}
         <div className="mt-4 border-y border-slate-200/80">
           {COLLABORATION_MAKERS.map((maker, index) => (
-            <button key={maker.kind} type="button" onClick={() => onChoose(maker.kind)} className={`group flex w-full items-center gap-4 py-4 text-left transition-colors active:bg-white ${index < COLLABORATION_MAKERS.length - 1 ? 'border-b border-slate-200/70' : ''}`}>
+            <button key={maker.kind} type="button" aria-pressed={activeKind === maker.kind} onClick={() => onChoose(maker.kind)} className={`group flex w-full items-center gap-4 py-4 text-left transition-colors active:bg-white ${index < COLLABORATION_MAKERS.length - 1 ? 'border-b border-slate-200/70' : ''}`}>
               <span className="grid h-10 w-10 shrink-0 place-items-center rounded-2xl text-sm font-bold text-white shadow-sm" style={{ background: maker.accent }}>{maker.shortLabel.slice(0, 1)}</span>
               <span className="min-w-0 flex-1"><span className="flex items-center gap-2 text-sm font-semibold text-slate-800">{maker.label}{activeKind === maker.kind && <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[9px] text-indigo-600">当前</span>}</span><span className="mt-1 block text-[11px] leading-relaxed text-slate-400">{maker.description}</span></span>
               <span className="text-slate-300 transition-transform group-hover:translate-x-1">→</span>
@@ -1033,7 +1070,7 @@ const CharacterTargetPicker: React.FC<{
         <div className="shrink-0 px-4 pb-2 pt-3">
           <label className="flex h-11 items-center gap-2 rounded-2xl bg-slate-100 px-3 ring-1 ring-transparent focus-within:bg-white focus-within:ring-slate-300">
             <MagnifyingGlass size={17} className="shrink-0 text-slate-400" />
-            <input value={query} onChange={event => { setQuery(event.target.value); setPage(0); }} placeholder="搜索角色" className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-slate-400" />
+            <input value={query} onChange={event => { setQuery(event.target.value); setPage(0); }} placeholder="搜索角色" className="min-w-0 flex-1 bg-transparent text-sm text-slate-800 outline-none placeholder:text-slate-400" />
             {query && <button type="button" onClick={() => { setQuery(''); setPage(0); }} className="grid h-7 w-7 place-items-center rounded-full text-slate-400 active:bg-slate-200" aria-label="清空搜索"><X size={14} /></button>}
           </label>
           {allowEmpty && (
@@ -1077,7 +1114,33 @@ const InstallablePreview: React.FC<{
   onClose: () => void;
 }> = ({ artifact, characters, currentCharacterId, onInstall, onClose }) => {
   const definition = COLLABORATION_MAKER_MAP[artifact.kind];
+  const chatPreview = useMemo(()=> {
+    if(!['whitebox-css','bubble-theme','psyche-css'].includes(artifact.kind))return null;
+    try{return {format:'sullyos-chat-decoration',version:1,name:artifact.title,parts:artifact.kind==='bubble-theme'?{bubbles:installableToChatTheme(artifact)}:artifact.kind==='psyche-css'?{psyche:{styleId:'echo',customCss:String(artifact.payload.css||'')}}:{css:String(artifact.payload.css||'')}};}catch{return null;}
+  },[artifact]);
   const errors = useMemo(() => validateInstallableArtifact(artifact), [artifact]);
+  // 桌面组件模板不能进下面那个 sandbox="" 的预览文档（文档的 CSP 禁止再嵌 iframe），改走和桌面同一套隔离的 TemplateWidgetFrame
+  const launcherWidget = useMemo(() => {
+    if (artifact.kind !== 'launcher-widget') return null;
+    const result = validateCustomWidget(artifact.payload);
+    return result.ok ? result.widget : null;
+  }, [artifact]);
+  // 会覆盖桌面上已有内容的两种作品，安装前先确认
+  const os = useOptionalOS();
+  const replaceNotice = useMemo(() => {
+    const theme = os?.theme;
+    if (artifact.kind === 'launcher-widget') {
+      const id = artifact.payload.id;
+      return Array.isArray(theme?.launcherCustomWidgets) && theme.launcherCustomWidgets.some(item => item?.id === id)
+        ? `组件库里已经有 id 为「${String(id)}」的模板。替换后，桌面上已经放着的这个组件会跟着变成新模板。`
+        : '';
+    }
+    if (artifact.kind === 'launcher-widget-css') {
+      return typeof theme?.launcherWidgetCss === 'string' && theme.launcherWidgetCss.trim() ? '现在的桌面组件样式会被这件作品整段替换。' : '';
+    }
+    return '';
+  }, [artifact, os?.theme]);
+  const [confirmReplace, setConfirmReplace] = useState(false);
   const [targetId, setTargetId] = useState(definition.target === 'optional-character' ? '' : currentCharacterId);
   const [targetPickerOpen, setTargetPickerOpen] = useState(false);
   const [installing, setInstalling] = useState(false);
@@ -1093,8 +1156,10 @@ const InstallablePreview: React.FC<{
         <button type="button" onClick={onClose} className="grid h-10 w-10 place-items-center rounded-full text-white/75 active:bg-white/10" aria-label="关闭预览"><X size={21} /></button>
         <div className="min-w-0 flex-1 px-2"><p className="text-[9px] uppercase tracking-[.18em] text-white/40">{definition.label} · Preview</p><h2 className="truncate text-sm font-semibold">{artifact.title}</h2></div>
       </header>
-      <div className="min-h-0 flex-1 bg-[#1a1d26] p-3 sm:p-5">
-        <iframe title={`${artifact.title}预览`} sandbox="" srcDoc={buildInstallablePreviewDocument(artifact)} className="h-full w-full rounded-[24px] border-0 bg-white shadow-2xl" />
+      <div className="min-h-0 flex-1 overflow-y-auto bg-[#1a1d26] p-3 sm:p-5">
+        {artifact.kind === 'launcher-widget'
+          ? (launcherWidget ? <div className="mx-auto max-w-sm"><CustomWidgetPreview widget={launcherWidget} cell={64} /></div> : null)
+          : chatPreview ? <div className="mx-auto max-w-sm rounded-2xl bg-white p-3 text-slate-700"><BeautyPresetPreview data={chatPreview}/></div> : <iframe title={`${artifact.title}预览`} sandbox="" srcDoc={buildInstallablePreviewDocument(artifact)} className="h-full w-full rounded-[24px] border-0 bg-white shadow-2xl" />}
       </div>
       <div className="shrink-0 border-t border-white/10 bg-[#11131a] px-4 pb-[max(1rem,env(safe-area-inset-bottom))] pt-3">
         {errors.length > 0 ? <div className="mb-3 rounded-xl bg-rose-500/12 px-3 py-2 text-[11px] leading-relaxed text-rose-200">{errors[0]}</div> : null}
@@ -1108,7 +1173,7 @@ const InstallablePreview: React.FC<{
             </button>
           </div>
         )}
-        <button type="button" onClick={() => void install()} disabled={errors.length > 0 || installing || (definition.target === 'character' && !targetId)} className="flex h-12 w-full items-center justify-center rounded-2xl bg-white text-sm font-semibold text-slate-950 disabled:opacity-35 active:scale-[.99]">{installing ? '正在保存…' : definition.target === 'new-character' ? '创建这个角色' : '使用该作品'}</button>
+        <button type="button" onClick={() => { if (replaceNotice) setConfirmReplace(true); else void install(); }} disabled={errors.length > 0 || installing || (definition.target === 'character' && !targetId)} className="flex h-12 w-full items-center justify-center rounded-2xl bg-white text-sm font-semibold text-slate-950 disabled:opacity-35 active:scale-[.99]">{installing ? '正在保存…' : definition.target === 'new-character' ? '创建这个角色' : '使用该作品'}</button>
       </div>
       <CharacterTargetPicker
         open={targetPickerOpen}
@@ -1118,6 +1183,11 @@ const InstallablePreview: React.FC<{
         onChoose={id => { setTargetId(id); setTargetPickerOpen(false); }}
         onClose={closeTargetPicker}
       />
+      {confirmReplace && (
+        <BeautyConfirmDialog title="替换现有内容？" confirm="替换" onClose={() => setConfirmReplace(false)} onConfirm={() => onInstall(targetId || undefined)}>
+          <p>{replaceNotice}</p>
+        </BeautyConfirmDialog>
+      )}
     </div>
   );
 };
@@ -1421,7 +1491,7 @@ const CollaborationFileLibrary: React.FC<{
   const shown = normalizedQuery
     ? files.filter(file => `${file.name} ${file.sessionTitle} ${file.format || ''} ${file.installableKind || ''} ${COLLABORATION_LIBRARY_GROUP_LABELS[collaborationLibraryGroupOf(file)]}`.toLocaleLowerCase().includes(normalizedQuery))
     : files;
-  const grouped = (['beautification', 'character', 'document'] as CollaborationLibraryGroup[])
+  const grouped = (['beautification', 'character', 'app', 'document'] as CollaborationLibraryGroup[])
     .map(group => ({ group, files: shown.filter(file => collaborationLibraryGroupOf(file) === group) }))
     .filter(section => section.files.length > 0);
   return (
@@ -1564,7 +1634,7 @@ const SessionDrawer: React.FC<{
         </div>
 
         <form onSubmit={event => { event.preventDefault(); const value = categoryName.trim(); if (!value) return; onCreateCategory(value); setCategoryName(''); }} className="flex shrink-0 gap-2 border-t border-slate-200 bg-white p-3">
-          <input value={categoryName} onChange={event => setCategoryName(event.target.value)} placeholder="新分类" className="min-w-0 flex-1 rounded-xl bg-slate-100 px-3 py-2 text-xs outline-none" />
+          <input value={categoryName} onChange={event => setCategoryName(event.target.value)} placeholder="新分类" className="min-w-0 flex-1 rounded-xl bg-slate-100 px-3 py-2 text-xs text-slate-800 placeholder:text-slate-400 outline-none" />
           <button type="submit" className="rounded-xl px-3 text-xs font-semibold text-slate-600">添加</button>
         </form>
       </aside>
@@ -1599,7 +1669,14 @@ const CollaborationWindow: React.FC<CollaborationWindowProps> = ({
 }) => {
   const [sessions, setSessions] = useState<CollaborationSession[]>([]);
   const [categories, setCategories] = useState<CollaborationCategory[]>([]);
-  const [settings, setSettings] = useState<CollaborationSettings>(() => cloneDefaultSettings());
+  const [savedSettings, setSettings] = useState<CollaborationSettings>(() => cloneDefaultSettings());
+  // The sidecar stays mounted while closed. Resolve linked sources from current
+  // props so changing the shared API also updates the next collaboration turn.
+  // Explicit mode overrides are detached (`custom`) and remain untouched.
+  const settings = useMemo(
+    () => hydrateCollaborationApiSettings(savedSettings, chatApi, apiPresets),
+    [savedSettings, chatApi, apiPresets],
+  );
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<CollaborationMessage[]>([]);
   const [transferOpen, setTransferOpen] = useState(false);
@@ -1614,16 +1691,20 @@ const CollaborationWindow: React.FC<CollaborationWindowProps> = ({
   const [libraryFiles, setLibraryFiles] = useState<CollaborationLibraryFile[]>([]);
   const [libraryLoading, setLibraryLoading] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [previewTheme, setPreviewTheme] = useState<CollaborationUiTheme | null>(null);
   const [makerOpen, setMakerOpen] = useState(false);
   const [previewArtifact, setPreviewArtifact] = useState<CollaborationInstallableArtifact | null>(null);
   const [sessionFilter, setSessionFilter] = useState<SessionFilter>('active');
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [draft, setDraft] = useState('');
+  const [makerSaving, setMakerSaving] = useState(false);
+  const makerSavingRef = useRef(false);
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const [requestedOutputFormat, setRequestedOutputFormat] = useState<CollaborationArtifactFormat | null>(null);
   const [uploadStatus, setUploadStatus] = useState('');
   const [isGenerating, setIsGenerating] = useState(false);
   const [streamingText, setStreamingText] = useState('');
+  const [toolStatus, setToolStatus] = useState('');
   const [loaded, setLoaded] = useState(false);
   const [actionDialog, setActionDialog] = useState<CollaborationDialogState | null>(null);
   const [editingMessage, setEditingMessage] = useState<CollaborationMessage | null>(null);
@@ -1738,12 +1819,13 @@ const CollaborationWindow: React.FC<CollaborationWindowProps> = ({
 
   const visibleEmojiLibrary = useMemo(() => {
     const visibleCategories = emojiCategories.filter(category => (
-      !category.allowedCharacterIds?.length || category.allowedCharacterIds.includes(character.id)
+      !category.personalOnly && (!category.allowedCharacterIds?.length || category.allowedCharacterIds.includes(character.id))
     ));
     const visibleIds = new Set(visibleCategories.map(category => category.id));
+    const hasDefaultGroup = emojiCategories.some(category => category.id === 'default');
     return {
       categories: visibleCategories,
-      emojis: emojis.filter(emoji => !emoji.categoryId || visibleIds.has(emoji.categoryId)),
+      emojis: emojis.filter(emoji => visibleIds.has(emoji.categoryId || 'default') || (!emoji.categoryId && !hasDefaultGroup)),
     };
   }, [character.id, emojiCategories, emojis]);
 
@@ -1855,8 +1937,8 @@ const CollaborationWindow: React.FC<CollaborationWindowProps> = ({
       setShowModePicker(true);
     });
     return () => { cancelled = true; };
-    // The shared API sources are captured when this character's sidecar opens.
-    // The settings picker always receives the latest props for explicit changes.
+    // Load stored data once per character; linked API sources are resolved above
+    // on every prop change without resetting the active session or its messages.
   }, [character.id]);
 
   useEffect(() => {
@@ -1935,6 +2017,7 @@ const CollaborationWindow: React.FC<CollaborationWindowProps> = ({
           try {
             const rawSummary = await summarizeCollaborationForMemory({
               profile: settings[session.mode],
+              characterId: character.id,
               characterName: character.name,
               userName: user.name,
               sessionTitle: session.title,
@@ -2015,7 +2098,7 @@ const CollaborationWindow: React.FC<CollaborationWindowProps> = ({
     if (categoryFilter === category.id) setCategoryFilter('all');
   };
 
-  const saveSettings = async (next: CollaborationSettings) => {
+  const saveSettings = async (next: CollaborationSettings, options?: { silent?: boolean }) => {
     await CollaborationStore.saveSettings(next);
     trackEvent('保存协同设置', {
       沉浸线路: analyticsEnum(next.immersive.source, ['chat', 'preset', 'custom'], 'custom'),
@@ -2033,7 +2116,9 @@ const CollaborationWindow: React.FC<CollaborationWindowProps> = ({
       });
     }
     setSettings(next);
-    notify('协同设置已保存', 'success');
+    if (!options?.silent) {
+      notify('协同设置已保存', 'success');
+    }
   };
 
   const handleFiles = async (files: FileList | null) => {
@@ -2069,6 +2154,7 @@ const CollaborationWindow: React.FC<CollaborationWindowProps> = ({
               const description = await describeImageWithVisionApi(
                 await collaborationBlobToDataUrl(blob),
                 chatApi.visionApi,
+                { appId: 'collaboration', appName: '协同工作', charId: character.id, charName: character.name, purpose: '识图' },
               );
               extractedText = `[参考图片视觉描述]\n${description}`;
             } catch (error: any) {
@@ -2158,12 +2244,28 @@ const CollaborationWindow: React.FC<CollaborationWindowProps> = ({
     }
   };
 
-  const chooseMaker = async (kind: CollaborationMakerKind) => {
-    if (!activeSession) return;
-    await updateSession({ ...activeSession, makerKind: kind, updatedAt: Date.now() });
-    trackEvent('选择协同制作类型', { 类型: analyticsMakerKind(kind) });
+  const chooseMaker = async (kind?: CollaborationMakerKind, sourceDraft = draft) => {
+    if (!activeSession || isGenerating || makerSavingRef.current) return;
+    const next = changeMakerSelection(activeSession.makerKind, kind, sourceDraft);
+    makerSavingRef.current = true;
+    setMakerSaving(true);
     setMakerOpen(false);
-    if (!draft.trim()) setDraft(`请和我一起做「${COLLABORATION_MAKER_MAP[kind].label}」。我希望它的感觉是：`);
+    try {
+      await updateSession({ ...activeSession, makerKind: next.makerKind, updatedAt: Date.now() });
+      setDraft(next.draft);
+      if (next.makerKind) trackEvent('选择协同制作类型', { 类型: analyticsMakerKind(next.makerKind) });
+      else notify('已取消制作，后续不再附加制作要求', 'info');
+    } catch {
+      notify('制作类型保存失败，请重试', 'error');
+    } finally {
+      makerSavingRef.current = false;
+      setMakerSaving(false);
+    }
+  };
+
+  const changeComposerDraft = (value: string) => {
+    setDraft(value);
+    if (!value.trim() && activeSession?.makerKind && !isGenerating) void chooseMaker(undefined, value);
   };
 
   const toggleChatCollaboration = async (enabled: boolean) => {
@@ -2208,6 +2310,7 @@ const CollaborationWindow: React.FC<CollaborationWindowProps> = ({
     const abortController = new AbortController();
     abortRef.current = abortController;
     setIsGenerating(true);
+    setToolStatus('');
     setStreamingText('');
     const taskText = collaborationMessageTaskText(latestUserMessage);
     let startedSession = sessionAtStart;
@@ -2251,7 +2354,7 @@ const CollaborationWindow: React.FC<CollaborationWindowProps> = ({
             ...focusedChatContext.chatContextSnapshot,
           ];
         }
-        if (!contextSnapshot) {
+        if (!contextSnapshot || !sessionAtStart.focusedSnapshotWithoutThinking) {
           contextSnapshot = await buildCollaborationContextSnapshot({
             char: liveHistory.character,
             user,
@@ -2276,6 +2379,7 @@ const CollaborationWindow: React.FC<CollaborationWindowProps> = ({
         ...sessionAtStart,
         title: nextTitle,
         contextSnapshot,
+        focusedSnapshotWithoutThinking: sessionAtStart.mode === 'focused' ? true : undefined,
         // Pre-upgrade sessions may contain a frozen transcript. Clear it once
         // touched; the current request uses liveChatContext directly instead.
         chatContextSnapshot: undefined,
@@ -2286,10 +2390,16 @@ const CollaborationWindow: React.FC<CollaborationWindowProps> = ({
 
       const reply = await runCollaborationTurn({
         profile,
-        contextSnapshot,
+        contextSnapshot: sessionAtStart.mode === 'focused'
+          ? contextSnapshot + collaborationThinkingPrompt(liveHistory.character, user)
+          : contextSnapshot,
         messages: requestMessages,
         signal: abortController.signal,
         onDelta: setStreamingText,
+        characterId: character.id,
+        characterName: character.name,
+        userName: user.name,
+        onStatus: setToolStatus,
         makerKind: startedSession.makerKind,
         chatContextSnapshot: liveChatContext,
         thinkingEnabled: !!character.showThinkingChain,
@@ -2354,12 +2464,13 @@ const CollaborationWindow: React.FC<CollaborationWindowProps> = ({
     } finally {
       if (abortRef.current === abortController) abortRef.current = null;
       setIsGenerating(false);
+      setToolStatus('');
       setStreamingText('');
     }
   };
 
   const send = async () => {
-    if (!activeSession || isGenerating || uploadStatus) return;
+    if (!activeSession || isGenerating || uploadStatus || makerSavingRef.current) return;
     const content = draft.trim();
     if (!content && pendingAttachments.length === 0) return;
     const profile = settings[activeSession.mode];
@@ -2391,7 +2502,7 @@ const CollaborationWindow: React.FC<CollaborationWindowProps> = ({
   };
 
   const rerollLatestReply = async () => {
-    if (!activeSession || isGenerating || uploadStatus) return;
+    if (!activeSession || isGenerating || uploadStatus || makerSavingRef.current) return;
     let lastUserIndex = -1;
     for (let index = messages.length - 1; index >= 0; index -= 1) {
       if (messages[index].role === 'user') {
@@ -2412,8 +2523,25 @@ const CollaborationWindow: React.FC<CollaborationWindowProps> = ({
     const requestMessages = messages.slice(0, lastUserIndex + 1);
     const latestUserMessage = requestMessages[lastUserIndex];
     const replacedMessages = messages.slice(lastUserIndex + 1);
+    const hasReplyAttachments = replacedMessages.some(m => (m.attachments?.length ?? 0) > 0);
+    const choice = await requestActionDialog({
+      title: '重新生成上一轮回复？',
+      description: hasReplyAttachments
+        ? `上一轮的 ${replacedMessages.length} 条回复及其中生成的文件与作品将从「协同文件与作品」移除，并重新生成。`
+        : replacedMessages.length > 0
+          ? `将删除上一轮的 ${replacedMessages.length} 条回复并重新生成。`
+          : '将基于最后一条用户消息重新发起一次回复生成。',
+      detail: hasReplyAttachments
+        ? '已发到 ChatApp 的附件仍可打开；此操作不可撤销。'
+        : undefined,
+      confirmLabel: '重新生成',
+      cancelLabel: '取消',
+      tone: hasReplyAttachments ? 'danger' : 'warning',
+    });
+    if (choice !== 'confirm') return;
     await CollaborationStore.deleteMessages(replacedMessages.map(message => message.id));
     setMessages(requestMessages);
+    if (libraryOpen && hasReplyAttachments) void refreshLibrary();
     trackEvent('重新生成协同回复', {
       上次结果: replacedMessages.some(message => message.role === 'assistant') ? '已完成' : replacedMessages.length > 0 ? '失败或停止' : '无回复',
     });
@@ -2446,12 +2574,25 @@ const CollaborationWindow: React.FC<CollaborationWindowProps> = ({
       notify('这条消息已经不存在了', 'error');
       return;
     }
+    const droppedMessages = editingMessage.role === 'user' ? messages.slice(messageIndex + 1) : [];
+    if (droppedMessages.length > 0) {
+      const choice = await requestActionDialog({
+        title: '保存修改并重新生成？',
+        description: `此条之后的 ${droppedMessages.length} 条对话及相关生成文件将被永久移除。`,
+        detail: droppedMessages.some(m => (m.attachments?.length ?? 0) > 0)
+          ? '其中生成的文件与作品会从「协同文件与作品」移除；已发到 ChatApp 的附件仍可打开。此操作不可撤销。'
+          : '此操作不可撤销。',
+        confirmLabel: '确认重新生成',
+        cancelLabel: '继续编辑',
+        tone: 'danger',
+      });
+      if (choice !== 'confirm') return;
+    }
     setEditSaving(true);
     try {
       const updatedMessage: CollaborationMessage = { ...editingMessage, content };
       await CollaborationStore.saveMessage(updatedMessage);
       if (updatedMessage.role === 'user') {
-        const droppedMessages = messages.slice(messageIndex + 1);
         await CollaborationStore.deleteMessages(droppedMessages.map(message => message.id));
         const requestMessages = [...messages.slice(0, messageIndex), updatedMessage];
         setMessages(requestMessages);
@@ -2585,7 +2726,9 @@ const CollaborationWindow: React.FC<CollaborationWindowProps> = ({
   const backgroundStyle: React.CSSProperties = backgroundUrl
     ? { backgroundImage: `linear-gradient(rgba(248,250,252,.78), rgba(248,250,252,.78)), url("${backgroundUrl}")`, backgroundSize: 'cover', backgroundPosition: 'center' }
     : { backgroundColor: '#f4f6fa', backgroundImage: 'radial-gradient(circle at 20% 0%, rgba(99,102,241,.09), transparent 28%), radial-gradient(circle at 90% 80%, rgba(148,163,184,.12), transparent 30%)' };
-  const uiTheme = settings.uiTheme || 'sully';
+  const appearance = useMemo(() => resolveCollaborationAppearance(settings), [settings.uiTheme, settings.customCss]);
+  const uiTheme = settingsOpen && previewTheme ? previewTheme : appearance.uiTheme;
+  const dark = !!COLLABORATION_UI_THEMES.find(item => item.id === uiTheme)?.dark;
   const uiThemeSpec = COLLABORATION_UI_THEMES.find(item => item.id === uiTheme) || COLLABORATION_UI_THEMES[0];
   const requestedAvatarMode = settings.avatarMode || 'theme';
   const avatarMode = requestedAvatarMode === 'theme' ? THEME_AVATAR_MODE[uiTheme] : requestedAvatarMode;
@@ -2613,14 +2756,17 @@ const CollaborationWindow: React.FC<CollaborationWindowProps> = ({
   }
 
   return (
-    <div className={`collab-ui-root collab-ui-${uiTheme} collab-avatar-${avatarMode} collab-avatar-style-${avatarStyle} absolute inset-0 z-[120] flex flex-col overflow-hidden bg-[#f4f6fa] font-sans animate-[collabEnter_.28s_cubic-bezier(.2,.8,.2,1)]`} style={uiTheme === 'sully' ? backgroundStyle : undefined}>
+    <div className={`collab-ui-root collab-ui-${uiTheme} ${dark ? 'collab-ui-dark' : ''} collab-avatar-${avatarMode} collab-avatar-style-${avatarStyle} absolute inset-0 z-[120] flex flex-col overflow-hidden bg-[#f4f6fa] font-sans animate-[collabEnter_.28s_cubic-bezier(.2,.8,.2,1)]`} style={uiTheme === 'sully' ? backgroundStyle : undefined}>
       <style>{`
         @keyframes collabEnter { from { opacity: 0; transform: translateY(14px) scale(.992); } to { opacity: 1; transform: none; } }
         @keyframes collabFade { from { opacity: 0; } to { opacity: 1; } }
         @keyframes collabRise { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
         @keyframes collabSheetIn { from { opacity: 0; transform: translateY(22px) scale(.985); } to { opacity: 1; transform: none; } }
         ${COLLABORATION_UI_THEME_CSS}
+        ${collaborationAppearanceCss}
       `}</style>
+
+      {!settingsOpen && appearance.customCss && <BlobRefStyle css={appearance.customCss} />}
 
       <header className="collab-safe-header collab-ui-header relative z-20 flex h-16 shrink-0 items-center border-b border-white/60 bg-white/78 px-2 shadow-[0_1px_0_rgba(15,23,42,.04)] backdrop-blur-xl">
         <button type="button" onClick={onClose} className="grid h-10 w-10 place-items-center rounded-full text-slate-600 active:bg-slate-100/80" aria-label="返回 ChatApp"><ArrowLeft size={22} /></button>
@@ -2700,14 +2846,15 @@ const CollaborationWindow: React.FC<CollaborationWindowProps> = ({
                     ? streamingRichOutput.text
                       ? <CollaborationMarkdownView content={streamingRichOutput.text} />
                       : <span className="flex items-center gap-2 text-sm text-slate-400"><SpinnerGap size={16} className="animate-spin" />{streamingRichLabel}</span>
-                    : <span className="flex items-center gap-2 text-sm text-slate-400"><SpinnerGap size={16} className="animate-spin" />{character.name} 正在处理</span>}
+                    : <span className="flex items-center gap-2 text-sm text-slate-400"><SpinnerGap size={16} className="animate-spin" />{toolStatus || `${character.name} 正在处理`}</span>}
                 </div>
               </div>
             )}
           </div>
 
           <div className="collab-ui-composer relative z-20 shrink-0 border-t border-white/70 bg-white/82 px-3 pb-[max(.75rem,env(safe-area-inset-bottom))] pt-2 backdrop-blur-xl">
-            <div className="collab-composer-tools mb-2 flex items-center gap-2 overflow-x-auto no-scrollbar">
+            {/* collab-composer-tools 放在外壳上：主题 CSS 给它限宽居中，箭头要贴着限宽后的边 */}
+            <OverflowRow wrapperClassName="collab-composer-tools mb-2" className="flex items-center gap-2 overflow-x-auto no-scrollbar">
               <button type="button" onClick={() => setMakerOpen(true)} disabled={isGenerating} className="collab-primary-action flex shrink-0 items-center gap-1.5 rounded-full bg-slate-900 px-3 py-1.5 text-[10px] font-semibold text-white disabled:opacity-40"><Plus size={12} weight="bold" />制作</button>
               <select
                 value={requestedOutputFormat || ''}
@@ -2720,9 +2867,10 @@ const CollaborationWindow: React.FC<CollaborationWindowProps> = ({
                 {OUTPUT_FORMAT_OPTIONS.map(option => <option key={option.value || 'auto'} value={option.value}>{option.label}</option>)}
               </select>
               {COLLABORATION_MAKERS.slice(0, 5).map(maker => (
-                <button key={maker.kind} type="button" onClick={() => void chooseMaker(maker.kind)} disabled={isGenerating} className={`shrink-0 rounded-full px-3 py-1.5 text-[10px] font-medium transition-colors disabled:opacity-40 ${activeSession.makerKind === maker.kind ? 'collab-accent-chip bg-indigo-100 text-indigo-700' : 'bg-slate-100 text-slate-500'}`}>{maker.shortLabel}</button>
+                <button key={maker.kind} type="button" aria-pressed={activeSession.makerKind === maker.kind} title={activeSession.makerKind === maker.kind ? '再次点击取消制作' : maker.label} onClick={() => void chooseMaker(maker.kind)} disabled={isGenerating || makerSaving} className={`flex shrink-0 items-center gap-1 rounded-full px-3 py-1.5 text-[10px] font-medium transition-colors disabled:opacity-40 ${activeSession.makerKind === maker.kind ? 'collab-accent-chip bg-indigo-100 text-indigo-700' : 'bg-slate-100 text-slate-500'}`}>{maker.shortLabel}{activeSession.makerKind === maker.kind && <X size={12} />}</button>
               ))}
-            </div>
+            </OverflowRow>
+            {activeSession.makerKind && <div className="mb-2 flex items-center justify-between gap-2 px-1 text-[11px] text-slate-500"><span>正在制作：{COLLABORATION_MAKER_MAP[activeSession.makerKind].shortLabel}</span><button type="button" disabled={isGenerating || makerSaving} onClick={() => void chooseMaker()} className="flex min-h-8 items-center gap-1 rounded-full px-3 text-slate-600 disabled:opacity-40"><X size={13} />取消制作</button></div>}
             {(pendingAttachments.length > 0 || uploadStatus) && (
               <div className="mb-2 flex gap-2 overflow-x-auto no-scrollbar">
                 {pendingAttachments.map(item => (
@@ -2740,7 +2888,8 @@ const CollaborationWindow: React.FC<CollaborationWindowProps> = ({
               <input ref={fileInputRef} type="file" multiple accept="image/png,image/jpeg,image/webp,image/gif,.pdf,.docx,.doc,.txt,.md,.markdown,.json,.csv,.tsv,.html,.htm,.xml,.yaml,.yml" className="hidden" onChange={event => void handleFiles(event.target.files)} />
               <textarea
                 value={draft}
-                onChange={event => setDraft(event.target.value)}
+                disabled={makerSaving}
+                onChange={event => changeComposerDraft(event.target.value)}
                 onKeyDown={event => {
                   if (event.key === 'Enter' && !event.shiftKey) {
                     event.preventDefault();
@@ -2754,14 +2903,14 @@ const CollaborationWindow: React.FC<CollaborationWindowProps> = ({
               {isGenerating ? (
                 <button type="button" onClick={() => abortCollaborationRequest(abortRef.current, '用户已停止生成')} className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-slate-900 text-white active:scale-95" aria-label="停止生成"><Stop size={15} weight="fill" /></button>
               ) : (
-                <button type="button" onClick={() => void send()} disabled={(!draft.trim() && pendingAttachments.length === 0) || !!uploadStatus} className="collab-primary-action grid h-9 w-9 shrink-0 place-items-center rounded-full bg-slate-900 text-white disabled:bg-slate-200 disabled:text-slate-400 active:scale-95" aria-label="发送"><PaperPlaneRight size={18} weight="fill" /></button>
+                <button type="button" onClick={() => void send()} disabled={makerSaving || (!draft.trim() && pendingAttachments.length === 0) || !!uploadStatus} className="collab-primary-action grid h-9 w-9 shrink-0 place-items-center rounded-full bg-slate-900 text-white disabled:bg-slate-200 disabled:text-slate-400 active:scale-95" aria-label="发送"><PaperPlaneRight size={18} weight="fill" /></button>
               )}
             </div>
           </div>
         </>
       )}
 
-      {transferOpen && activeSession && <div className="absolute inset-0 z-[180] flex flex-col bg-slate-50" role="dialog" aria-modal="true" aria-label="选择发送到 ChatApp 的消息" style={{ paddingTop: 'var(--safe-top)', paddingBottom: 'var(--safe-bottom)' }}>
+      {transferOpen && activeSession && <div className="absolute inset-0 z-[180] flex flex-col bg-slate-50 text-slate-800" role="dialog" aria-modal="true" aria-label="选择发送到 ChatApp 的消息" style={{ paddingTop: 'var(--safe-top)', paddingBottom: 'var(--safe-bottom)' }}>
         <header className="flex items-center justify-between gap-2 border-b border-slate-200 p-4">
           <button disabled={transferring} onClick={() => setTransferOpen(false)} className="text-sm text-slate-500">取消</button>
           <h2 className="text-sm font-semibold">选择消息</h2>
@@ -2808,15 +2957,20 @@ const CollaborationWindow: React.FC<CollaborationWindowProps> = ({
       {settingsOpen && (
         <ApiSettingsPanel
           settings={settings}
+          initialMode={activeSession?.mode || 'immersive'}
           character={character}
+          characters={characters}
           user={user}
           chatCollaborationEnabled={chatCollaborationEnabled}
           chatApi={chatApi}
           apiPresets={apiPresets}
           availableModels={availableModels}
+          notify={notify}
           onToggleChatCollaboration={enabled => void toggleChatCollaboration(enabled)}
+          onPreviewTheme={setPreviewTheme}
+          onAppearanceApplied={appearance => setSettings(previous => ({ ...previous, ...appearance }))}
           onSave={saveSettings}
-          onClose={() => setSettingsOpen(false)}
+          onClose={() => { setSettingsOpen(false); setPreviewTheme(null); }}
         />
       )}
 
@@ -2836,7 +2990,8 @@ const CollaborationWindow: React.FC<CollaborationWindowProps> = ({
               类型: analyticsMakerKind(previewArtifact.kind),
               目标: targetCharacterId ? '角色' : '全局',
             });
-            notify(message, 'success');
+            // 空消息：作品只是交给了别处（App 转到应用管理的安装页），还没装上，不报「已完成」
+            if (message) notify(message, 'success');
             setPreviewArtifact(null);
           }}
         />

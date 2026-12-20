@@ -10,13 +10,20 @@ import type {
     StoryTheaterPresetPrompt,
     UserProfile,
 } from '../types';
-import nightScreeningV627 from '../assets/presets/night-screening-v6.14.sully.json';
+import nightScreening from '../assets/presets/night-screening-v6.14.sully.json';
 import {
     type WorldbookScanMessage,
 } from './worldbook';
 import { shareOrDownloadFile } from './shareExport';
+import { isOutputLimitReason } from './outputLimit';
+import { IS_IOS_PACKAGE } from './iosPackage';
+import { hasReliableMessageTimestamp } from './storyTheaterTimeline';
 
 export type StoryApiRole = 'system' | 'user' | 'assistant';
+export function hasStoryTheaterParticipant(entry: StoryTheaterEntry, characters: CharacterProfile[]): boolean {
+    return characters.some(char => entry.characterIds.includes(char.id)
+        || (!entry.writesToCharacterMemory && entry.mask?.type === 'character' && entry.mask.id === char.id));
+}
 export interface StoryApiMessage { role: StoryApiRole; content: string; }
 
 export interface StoryPromptSlots {
@@ -210,10 +217,11 @@ export const normalizeStoryTheater = (entry: StoryTheaterEntry): StoryTheaterEnt
         characterIds: Array.isArray(entry.characterIds) ? entry.characterIds.filter(Boolean) : [],
         writesToCharacterMemory: entry.writesToCharacterMemory === true,
         characterMemoryDates: entry.characterMemoryDates || {},
-        carryCharacterMemory: entry.writesToCharacterMemory ? true : entry.carryCharacterMemory !== false,
+        carryCharacterMemory: entry.writesToCharacterMemory ? true : entry.carryCharacterMemory === true,
         characterContextLimits: entry.characterContextLimits || {},
         archiveAfter,
         archiveKeepRecent,
+        archiveMode: entry.archiveMode === 'manual' ? 'manual' : 'auto',
         archiveStrategy: entry.archiveStrategy === 'vector' ? 'vector' : 'summary',
         archives: Array.isArray(entry.archives) ? entry.archives : [],
         selectedWorldbookIds: Array.isArray(entry.selectedWorldbookIds) ? entry.selectedWorldbookIds.filter(Boolean) : [],
@@ -416,7 +424,15 @@ const mergeNightScreeningBackstageAndDebts = (document: StoryTheaterPresetDocume
             if (prompt.id === 'nmj-v3-scene-header') return {
                 ...prompt,
                 content: replacePromptLine(
-                    prompt.content,
+                    replacePromptLine(
+                        replacePromptLine(
+                            prompt.content,
+                            '- 先从角色卡、世界资料、场景和聊天历史寻找已经成立的日期、星期与时刻；不得覆盖已有时间；',
+                            '- 先从当前剧情（前提、常驻事件盒、本剧情共享档案）、本剧场聊天历史（上一层剧场正文的 <scene_header><time>）及用户最新推进中寻找已经成立的本故事时间；角色资料中携带的既有记忆、日程或往期聊天日期仅作过往背景，不得当成当前剧场的基准时间；',
+                        ),
+                        '- 第一轮自行确定的时间从此成为故事事实。之后根据对话、移动、等待、睡眠与时间跳跃实际经过的时长推进，不得每轮重新随机日期；',
+                        '- 第一轮自行确定的时间从此成为故事事实。之后优先服从用户在本轮明确写出的时间推进或新日期锚点（如“推进剧情到X天后”“现在是X月X日”），未指定跳时则根据对话、移动、等待与睡眠实际经过的时长推进，不得被角色既有记忆中的现实日期拉回，也不得每轮重新随机日期；',
+                    ),
                     '正文结束后，依次输出',
                     '正文结束后，依次输出已启用的“幕后与余波”（幕后暗格后紧接镜头债）、世界线、小剧场、回复选项和多角色双向关系温度。',
                 ),
@@ -503,11 +519,28 @@ const mergeNightScreeningBackstageAndDebts = (document: StoryTheaterPresetDocume
     };
 };
 
+/**
+ * iOS 安装包的内置默认：镜头轴停在含蓄档（M0，关键处切镜）。预设里只有镜头轴决定相处场景写到多细，
+ * 所以只动这一轴的默认值；三档都留着，照常切换。已保存的剧情快照和用户自己的预设不经过这里。
+ * 取舍见 docs/ios-package.md「内置剧情预设」。
+ */
+export const tightenNightScreeningForIosPackage = (document: StoryTheaterPresetDocument): StoryTheaterPresetDocument => ({
+    ...document,
+    prompts: document.prompts.map(prompt => {
+        if (prompt.id === 'nmj-v69-intimacy-camera-m0') return { ...prompt, enabled: true, name: prompt.name.replace('｜备选', '｜默认') };
+        if (prompt.id === 'nmj-v69-intimacy-camera-m1') return { ...prompt, enabled: false, name: prompt.name.replace('｜默认', '｜备选') };
+        if (prompt.id === 'nmj-v69-intimacy-camera-note') return { ...prompt, content: prompt.content.replace('默认 M1', '默认 M0') };
+        return prompt;
+    }),
+});
+
+const nightScreeningDocument = mergeNightScreeningBackstageAndDebts(normalizeDocument(nightScreening, '糯米鸡｜夜班放映室 V6.30'));
+
 export const BUILTIN_NIGHT_SCREENING_PRESET: StoryTheaterPreset = {
     id: 'builtin-night-screening',
-    name: '糯米鸡｜夜班放映室 V6.27',
+    name: '糯米鸡｜夜班放映室 V6.30',
     format: 'sullyos-story-preset',
-    document: mergeNightScreeningBackstageAndDebts(normalizeDocument(nightScreeningV627, '糯米鸡｜夜班放映室 V6.27')),
+    document: IS_IOS_PACKAGE ? tightenNightScreeningForIosPackage(nightScreeningDocument) : nightScreeningDocument,
     builtIn: true,
     createdAt: 0,
     updatedAt: 0,
@@ -518,24 +551,9 @@ export const withBuiltInStoryPresets = (presets: StoryTheaterPreset[]): StoryThe
     ...presets.filter(preset => !preset.id.startsWith('builtin-night-screening')),
 ];
 
-/**
- * 快捷设置历史上保存的是整份内置文档。升级内置预设时只继承同 ID 条目的
- * 开关选择，正文与新增模块始终使用最新版；自建预设仍完整保留用户内容。
- */
-export const resolveStoryPresetDocument = (
-    preset: StoryTheaterPreset,
-    override?: StoryTheaterPresetDocument,
-): StoryTheaterPresetDocument => {
-    if (!override) return preset.document;
-    if (!preset.builtIn) return override;
-    const enabledById = new Map(override.prompts.map(prompt => [prompt.id, prompt.enabled]));
-    return {
-        ...preset.document,
-        prompts: preset.document.prompts.map(prompt => enabledById.has(prompt.id)
-            ? { ...prompt, enabled: enabledById.get(prompt.id) === true }
-            : prompt),
-    };
-};
+/** 本剧情已保存的预设是完整快照；只有仅存 ID 的剧情才读取库内版本。 */
+export const resolveStoryPresetDocument = (preset: StoryTheaterPreset, snapshot?: StoryTheaterPresetDocument): StoryTheaterPresetDocument =>
+    snapshot ?? preset.document;
 
 export const parseStoryTheaterPreset = (rawText: string, sourceFileName: string, now: number = Date.now()): StoryTheaterPreset => {
     if (rawText.length > 5 * 1024 * 1024) throw new Error('预设超过 5 MB，请先移除内嵌素材或脚本数据');
@@ -589,7 +607,7 @@ const STORY_PRESET_GROUP_SPECS = [
     { key: 'input', label: '输入处理', description: '长片意识、转述、回放与即时接戏', start: 'nmj-v64-section-input-start', end: 'nmj-v64-section-input-end' },
     { key: 'sources', label: '角色与世界', description: '角色卡、世界书、你的身份、场景、示例与历史', start: 'nmj-v64-section-sources-start', end: 'nmj-v64-section-sources-end', protected: true },
     { key: 'story', label: '人物与剧情', description: '人物发动机、证据门、推进、对白与纠偏', start: 'nmj-v64-section-story-start', end: 'nmj-v64-section-story-end' },
-    { key: 'tone', label: '文风与张力', description: '文风、场景张力、亲密镜头与叠加仲裁', start: 'nmj-v64-section-style-start', end: 'nmj-v64-section-arbitration-end' },
+    { key: 'tone', label: '文风与张力', description: '文风、场景张力、相处场景与叠加仲裁', start: 'nmj-v64-section-style-start', end: 'nmj-v64-section-arbitration-end' },
     { key: 'camera', label: '镜头与关系', description: '人称、执笔权与多角色 U→C 关系温度', start: 'nmj-v64-section-camera-start', end: 'nmj-v65-section-affinity-end' },
     { key: 'output', label: '语言与输出', description: '语言、篇幅、场景条、幕后与余波、世界线', start: 'nmj-v64-section-language-start', end: 'nmj-v64-section-output-end' },
     { key: 'extras', label: '幕间与选项', description: '小剧场、边角频道与回复方向', start: 'nmj-v64-section-theater-start', end: 'nmj-v64-section-choices-end' },
@@ -974,6 +992,7 @@ export const buildStoryIdentityGuard = (
         '- 生成回复的一方不属于故事人物。系统指令为方便表达而出现的“你”，只是执行语法，不能据此把生成端写进故事，也不能把故事里的“你”解释成生成端自己。',
         '- 用户最新输入仍按实际句法辨认说话人与受话人；但在最终输出的叙事旁白、场景条和关系面板中，未另行点名的“你／你的”只允许指用户侧剧情身份。',
         perspectiveRule,
+        '- 剧场时间线锚点：<scene_header><time> 只承接本剧场「当前剧情／常驻事件盒／上一层剧场正文」已确立的故事时间，并优先执行用户在本轮明确写出的时间推进或新日期设定（如“推进剧情到X天后”“现在是X月X日”）；角色资料与既有记忆里的日期只代表人物过去背景，不得覆盖本剧场的时间线。',
         '- 历史助手回复只是已经发生的旧剧情：继承事实，不继承它过去使用的第一、第二或第三人称。当前启用的人称模式是本轮唯一标准。',
     ].join('\n');
 };
@@ -1037,6 +1056,11 @@ export const compileStoryPreset = (input: {
         }
         if (!prompt.enabled || prompt.section) continue;
         let raw = prompt.content;
+        // Leave saved documents intact. Omit the retired school-setting instruction
+        // when sending a historical built-in snapshot.
+        if (preset?.builtIn && prompt.id === 'nmj-v69-intimacy-control') {
+            raw = raw.replace(/，也不把校园、制服、同学关系或青涩气质[^。\n]*。/g, '。');
+        }
         if (prompt.marker) {
             if (injectedMarkers.has(prompt.marker)) continue;
             injectedMarkers.add(prompt.marker);
@@ -1385,14 +1409,23 @@ export const formatActorRecentMessages = (
     messages: Message[],
     originalUserName?: string,
     currentIdentityName?: string,
+    options?: { includeTimestamps?: boolean },
 ): string => {
     if (messages.length === 0) return '';
     const originalUser = originalUserName?.trim() || '你';
     const currentIdentity = currentIdentityName?.trim() || originalUser;
+    const withTimestamps = options?.includeTimestamps === true && char.timeAwarenessEnabled !== false;
     const rows = messages.map(message => {
         const speaker = message.role === 'user' ? `记忆中的你（${originalUser}）` : message.role === 'assistant' ? char.name : '系统';
-        const clean = String(message.content || '').replace(/data:[^\s]+/gi, '[媒体]').slice(0, 4000);
-        return `- [${new Date(message.timestamp).toLocaleString()}] ${speaker}：${clean}`;
+        const clean = String(message.content || '')
+            .replace(/<scene_header\b[^>]*>[\s\S]*?<\/scene_header\s*>/gi, '')
+            .replace(/data:[^\s]+/gi, '[媒体]')
+            .trim()
+            .slice(0, 4000);
+        const prefix = withTimestamps && hasReliableMessageTimestamp(message)
+            ? `[${new Date(message.timestamp).toLocaleString()}] `
+            : '';
+        return `- ${prefix}${speaker}：${clean}`;
     });
     const identityReminder = currentIdentity === originalUser
         ? ''
@@ -1448,19 +1481,34 @@ export const describeEmptyStoryCompletion = (data: unknown): string => {
     const finishReason = String(choice?.finish_reason || choice?.finishReason || '').trim();
     const providerDetail = storyApiDetail(record?.error) || storyApiDetail(record?.message);
     if (providerDetail) return `没有生成正文：${providerDetail.slice(0, 500)}`;
-    if (finishReason === 'length' || finishReason === 'max_tokens') {
+    if (isOutputLimitReason(finishReason)) {
         return '没有生成正文：模型在写出正文前已用完输出额度（finish_reason=length）。请提高“最大输出”，或降低模型思考量后重试';
     }
     if (finishReason === 'content_filter') return '没有生成正文：上游内容过滤拦截了本次回复（finish_reason=content_filter）';
     return `没有生成正文${finishReason ? `（finish_reason=${finishReason}）` : '：上游返回了空内容'}，请重试`;
 };
 
-export const memoryTimestampForCharacter = (entry: StoryTheaterEntry, charId: string, realTimestamp: number): number => {
+/** 仅表示设定中的剧情时间，禁止写入 Message.timestamp 或用于现实互动间隔。 */
+export const storyTimelineTimestampForCharacter = (entry: StoryTheaterEntry, charId: string, realTimestamp: number): number => {
     const anchorText = entry.characterMemoryDates?.[charId];
     const storyAnchor = anchorText ? new Date(anchorText).getTime() : NaN;
     if (!Number.isFinite(storyAnchor)) return realTimestamp;
     return storyAnchor + Math.max(0, realTimestamp - entry.createdAt);
 };
+
+/** 现实时间用于共享历史排序；角色的剧情时间单独保存，不改变消息收发时间。 */
+export const createStoryTheaterMirrorMessage = (
+    entry: StoryTheaterEntry,
+    charId: string,
+    central: Pick<Message, 'id' | 'role' | 'content' | 'timestamp'>,
+): Omit<Message, 'id'> => ({
+    charId, role: central.role, type: 'text', content: central.content, timestamp: central.timestamp,
+    metadata: {
+        source: 'story_theater_memory', theaterId: entry.id, theaterTitle: entry.title,
+        theaterCentralId: central.id, theaterTimestampVersion: 1, theaterReceivedAt: central.timestamp,
+        theaterTimelineTimestamp: storyTimelineTimestampForCharacter(entry, charId, central.timestamp),
+    },
+});
 
 export const makeStoryPresetFileName = (name: string): string => {
     const safeName = name.replace(/[\\/:*?"<>|]/g, '_').trim().slice(0, 80) || '剧情预设';

@@ -1,8 +1,16 @@
-import React, { useEffect, useRef, useState } from 'react';
+import BeautyConfirmDialog from '../share/BeautyConfirmDialog';
+import {readCssAttribution,stampBeautyCss} from '../../utils/beautyCssAttribution';
+import BeautyPresetPreview from '../share/BeautyPresetPreview';
+import {WHITEBOX_AI_PROMPT as AI_PROMPT} from '../../utils/chatWhitebox';
+import {portableCssImages} from '../../utils/cssImageAssets';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { ArrowsOutSimple, MagnifyingGlass } from '@phosphor-icons/react';
 import { DB } from '../../utils/db';
+import { useOS } from '../../context/OSContext';
 import { shareOrDownloadFile } from '../../utils/shareExport';
 import { readShareText } from '../../utils/pngShare';
 import { FileOrImageImport } from '../share/FileOrImageImport';
+import { CssCodeExpandModal } from './CssCodeEditor';
 
 // 聊天「白框」自定义 CSS 编辑器（Appearance 全局默认 与 单角色定制 共用）。
 // 选择器钩子覆盖顶栏、输入栏、整屏背景与普通消息布局；完整清单见下方 AI_PROMPT。
@@ -10,79 +18,6 @@ import { FileOrImageImport } from '../share/FileOrImageImport';
 const PRESET_STORE_KEY = 'sully_chrome_css_presets_v1';
 
 // 丢给别的 AI 的提示词（让它按想要的风格生成整段 CSS）。
-const AI_PROMPT = `你是一个 CSS 设计师。我在用一个叫 SullyOS·糯米机 的「浏览器里的虚拟手机」聊天 App，
-它允许我用一段自定义 CSS 来重新设计聊天外壳与消息布局。
-这段 CSS 会被注入到聊天界面里，通过下面这些固定类名生效。请帮我写一整段 CSS，
-实现我想要的风格——你有很高的自由度，不要只改颜色，可以大胆重构整个顶栏的视觉。
-
-【可用的类名（只能用这些，别用全局选择器）】
-- .sully-chat-root      整个聊天屏（最外层背景）
-- .sully-chat-header    顶栏整块（已是 position: relative，可在内部绝对定位子元素）
-- .sully-chat-back      左侧返回箭头按钮
-- .sully-chat-avatar    角色头像（默认圆形 img，可改尺寸/形状/位置/遮罩）
-- .sully-chat-name      角色名字
-- .sully-chat-status    名字旁/下的在线状态区
-- .sully-chat-buffs     情绪状态栏容器；其中每个情绪胶囊是 .sully-chat-buffs button
-- .sully-chat-token     右上角 token 用量小标签
-- .sully-chat-trigger   右侧「触发 AI」的小闪电按钮
-- .sully-chat-inputbar  底部输入栏整块
-- .sully-chat-composer 输入栏内的输入行（建议用此类名，不依赖子元素序号）
-- .sully-chat-input-wrap / .sully-chat-textarea 输入框外壳 / 文本输入框
-- .sully-chat-actions-button / .sully-chat-send-button 功能按钮 / 发送按钮
-- .sully-chat-emoji-suggestions 表情联想区（输入栏外的独立同级区域）
-- .sully-chat-auto-reply 自动回复倒计时（输入栏外的独立同级区域）
-- .sully-chat-panel     点「＋」拉起的功能面板（表情/动作菜单），其中按钮是 .sully-chat-panel button
-- .sully-chat-message   普通消息整行；同时带 -ai / -user 和 -group-first / -group-last 状态类
-- .sully-chat-message-content 该条消息的气泡列
-- .sully-chat-message-avatar  默认贴在组末气泡旁的头像
-- .sully-chat-turn-avatar-slot 每组首条的头像槽（默认 display:none，内部已有正确的双方头像）
-- .sully-chat-turn-avatar      上述头像槽里的头像容器；图片是 .sully-chat-message-avatar-img
-- .sully-chat-avatar-wrap      消息头像通用容器（含组首头像），可用 ::before / ::after 添加头像框
-- .sully-chat-message-avatar-img 头像图片；修改 border-radius / clip-path 可改变方圆或异形轮廓
-- .sully-chat-avatar-frame     气泡工坊已有的头像框贴图（仅设置了贴图时存在）；可隐藏以免与 CSS 框叠加
-- .sully-chat-transfer-card / .sully-chat-transfer-receipt 转账主卡 / 收款或退回回执
-- .sully-chat-transfer-header / -icon / -brand / -watermark 转账标题行 / 图标 / 品牌文字 / 水印（均为 sully-chat-transfer 前缀）
-- .sully-chat-transfer-amount / -note / -recipient / -status 金额 / 备注 / 收款方 / 状态（同上前缀）
-- .sully-chat-transfer-overlay / -dialog / -accept / -return 转账弹窗遮罩 / 详情面板 / 接收 / 退回按钮（同上前缀）
-  主卡和回执可用 [data-status="pending"] / [data-status="accepted"] / [data-status="returned"] 区分状态。
-- .sully-bubble-ai / .sully-bubble-user 角色 / 用户气泡
-- .sully-schedule-change      角色修改未来日程后浮出的整张回执
-- .sully-schedule-change-head / -mark / -kicker  回执标题行 / 勾选标记 / 标题文字
-- .sully-schedule-change-list / -row             修改列表 / 单条修改
-- .sully-schedule-change-time / -before / -arrow / -after  时段 / 原计划 / 箭头 / 新计划
-- .sully-schedule-change-shine                    掠过回执的一次性高光
-
-【必须遵守的规范】
-1. 覆盖默认样式必须加 !important（尤其 .sully-chat-buffs button 带内联样式，不加 !important 盖不掉）。
-2. 只允许使用上面的 .sully-chat-* / .sully-bubble-* / .sully-schedule-change* 选择器及其后代/伪元素，禁止写 body、*、div、html 这类全局选择器（会污染其它界面）。
-3. 这是移动端窄屏（宽约 390px），尺寸请克制、用相对单位或小数值。
-4. 顶栏顶部已自动留出状态栏安全区。装饰若要贴最顶部，用 top: calc(var(--safe-top) + 数值)。
-5. 不要 display:none 掉 .sully-chat-back（否则用户无法返回），除非我明确要求。
-6. 想让装饰溢出到顶栏外（如垂下的挂饰、超出的波浪），需给 .sully-chat-header 加 overflow: visible。
-7. 性能：可以用静态 backdrop-filter/blur，但不要对 blur/backdrop 做持续动画。
-8. 若要“每轮头像在气泡上方”：显示 .sully-chat-turn-avatar-slot、隐藏 .sully-chat-message-avatar，
-   给 .sully-chat-message-group-first 留出顶部空间，并清零 .sully-chat-message-content 的左右 margin。
-9. CSS 头像框画在 .sully-chat-avatar-wrap::after 上：content:""; position:absolute; inset:-20%;
-   background:url(透明框图直链) center/contain no-repeat; pointer-events:none; z-index:20。
-   容器保持 overflow:visible，只对 .sully-chat-message-avatar-img 做圆角或 clip-path，避免裁掉外框。
-   可用 .sully-chat-message-ai / .sully-chat-message-user 后代选择器区分双方；这些样式随 CSS 预设保存和切换。
-   顶栏 .sully-chat-avatar 是 img，不要在它上面使用伪元素头像框。
-
-【可以自由发挥的部分】
-- 背景：纯色、渐变、重复图案、图片（background: url(图片直链)）、多层叠加，随意。
-- 形状：border-radius、clip-path（不规则切角/波浪）任意；不规则形状不必额外垫白底。
-- 质感：box-shadow、inset 阴影、发光、描边。
-- 头像：加边框、光环、改大小/形状（甚至异形/横幅）。
-- 文字：字色、字重、字间距、文字阴影/发光。
-- 情绪胶囊 / token / 面板按钮：背景色、字色、边框、圆角。
-- 重新布局：用 position: absolute 把头像/名字/闪电/token 摆到顶栏里的任意位置。
-- 装饰元素：用 ::before / ::after 加角标、条纹、图标、挂件、光带等（记得写 content 和 position）。
-- 动画：可用 @keyframes + animation（适度、别太晃眼）。
-
-【输出要求】
-直接输出一整段可用的 CSS（可以带少量注释说明），不需要长篇解释。
-我现在想要的风格是：______（在这里填你的需求，例如「赛博朋克霓虹」「和风温泉」「Y2K 千禧辣妹」「极简性冷淡」等）`;
-
 type Preset = { name: string; code: string; swatch?: string };
 
 // 从一段 CSS 里尽力抠出 .sully-chat-header 的背景值，给「我的预设」生成缩略色块（抠不到则用中性灰）。
@@ -191,7 +126,7 @@ const PRESETS: Preset[] = [
 }
 .sully-chat-header::before{
   content:"" !important;position:absolute !important;
-  top:calc(var(--safe-top) + 4px) !important;right:14px !important;
+  top:calc(var(--chrome-top, var(--safe-top, 0px)) + 4px) !important;right:14px !important;
   width:60px !important;height:60px !important;border-radius:50% !important;
   background:radial-gradient(circle, rgba(255,255,255,.55) 0%, transparent 70%) !important;
   filter:blur(2px) !important;pointer-events:none !important;
@@ -239,7 +174,7 @@ const PRESETS: Preset[] = [
     linear-gradient(165deg,#ffe3c4 0%, #ffd0b0 38%, #ffb9ad 62%, #f7a9b0 84%, #ef9bb0 100%) !important;
 }
 .sully-chat-header::before{
-  content:"";position:absolute;left:.6rem;right:.6rem;top:calc(var(--safe-top) + .1rem);height:2.6rem;pointer-events:none;z-index:0;
+  content:"";position:absolute;left:.6rem;right:.6rem;top:calc(var(--chrome-top, var(--safe-top, 0px)) + .1rem);height:2.6rem;pointer-events:none;z-index:0;
   background:
     radial-gradient(42% 60% at 22% 80%, rgba(255,255,255,.55), transparent 70%),
     radial-gradient(36% 55% at 52% 85%, rgba(255,255,255,.48), transparent 70%),
@@ -304,10 +239,36 @@ const copyText = async (text: string): Promise<boolean> => {
     } catch { return false; }
 };
 
-const ChromeCssEditor: React.FC<{ value: string; onChange: (css: string) => void }> = ({ value, onChange }) => {
+const ChromeCssEditor: React.FC<{ value: string; onChange: (css: string) => void; onSelectPreset?: (css: string) => Promise<void> }> = ({ value, onChange, onSelectPreset }) => {
+    const [exportMode,setExportMode]=useState<'current'|'batch'|null>(null);
+    const [exportCredit,setExportCredit]=useState(()=>{try{return JSON.parse(localStorage.getItem('sully-beauty-author-defaults-v1')||'{}').credit||'';}catch{return '';}});
+    const [exportNotice,setExportNotice]=useState('');
+    const signedCss=(css:string,name:string)=>{const old=readCssAttribution(css);if(old?.allowRedistribute===false)throw Error('作者禁止二次传播');return stampBeautyCss(css,old||{name,credit:exportCredit,category:'whitebox'});};
     const [copied, setCopied] = useState(false);
     const [custom, setCustom] = useState<Preset[]>([]);
+    const [pendingDeletePreset, setPendingDeletePreset] = useState<Preset | null>(null);
+    const [pendingApply, setPendingApply] = useState<Preset | null>(null);
+    const [confirmClearOpen, setConfirmClearOpen] = useState(false);
     const presetImageRef = useRef<HTMLInputElement>(null);
+    const { addToast } = useOS();
+    // 起名和粘贴导出码用就地展开的一行输入框，不用原生 prompt（iOS 全屏 PWA 里会打断操作、也不跟主题）
+    const [inlineInput, setInlineInput] = useState<null | { kind: 'save' | 'import'; text: string }>(null);
+    const [previewOpen,setPreviewOpen]=useState(false);
+    const [expandState, setExpandState] = useState<{ open: boolean; focusSearch: boolean }>({ open: false, focusSearch: false });
+    const expandTriggerRef = useRef<HTMLButtonElement | null>(null);
+    const expandSelectionRef = useRef<[number, number] | null>(null);
+    const hasEmbeddedImages = value.includes('data:image/');
+    const openExpanded = (focusSearch: boolean, button: HTMLButtonElement | null) => {
+        expandTriggerRef.current = button;
+        if (hasEmbeddedImages) expandSelectionRef.current = null;
+        setExpandState({ open: true, focusSearch });
+    };
+    const closeExpanded = useCallback((selection?: [number, number]) => {
+        setExpandState({ open: false, focusSearch: false });
+        if (selection && !hasEmbeddedImages) expandSelectionRef.current = selection;
+        expandTriggerRef.current?.focus({ preventScroll: true });
+    }, [hasEmbeddedImages]);
+    const previewPack=React.useMemo(()=>({format:'sullyos-chat-decoration',version:1,name:'白框预览',parts:{css:value}}),[value]);
 
     useEffect(() => {
         let alive = true;
@@ -321,12 +282,26 @@ const ChromeCssEditor: React.FC<{ value: string; onChange: (css: string) => void
         if (await copyText(AI_PROMPT)) { setCopied(true); window.setTimeout(() => setCopied(false), 1800); }
     };
     const handleSavePreset = () => {
-        if (!value.trim() || typeof window === 'undefined') return;
-        const name = window.prompt('给这套装扮 CSS 预设起个名字（所有角色通用）：', '我的预设')?.trim();
-        if (!name) return;
-        commitCustom([...custom.filter((p) => p.name !== name), { name, code: value }]);
+        if (!value.trim()) return;
+        setInlineInput({ kind: 'save', text: '我的预设' });
     };
-    const handleDeletePreset = (name: string) => commitCustom(custom.filter((p) => p.name !== name));
+    const submitInlineInput = () => {
+        if (!inlineInput) return;
+        const text = inlineInput.text.trim();
+        setInlineInput(null);
+        if (!text) return;
+        if (inlineInput.kind === 'save') commitCustom([...custom.filter((p) => p.name !== text), { name: text, code: value }]);
+        else importPresetCode(text);
+    };
+    const handleDeletePreset = (preset: Preset) => setPendingDeletePreset(preset);
+    const applyPreset = (presetName: string, targetCss: string) => {
+        if (value.trim() && value.trim() !== targetCss.trim()) {
+            setPendingApply({ name: presetName, code: targetCss });
+            return;
+        }
+        if (onSelectPreset) void onSelectPreset(targetCss).catch(error => addToast(error?.message || '白框应用失败', 'error'));
+        else onChange(targetCss);
+    };
 
     const handleTxtImport = async (event: React.ChangeEvent<HTMLInputElement>) => {
         const file = event.target.files?.[0];
@@ -334,58 +309,39 @@ const ChromeCssEditor: React.FC<{ value: string; onChange: (css: string) => void
         try {
             const css = (await readShareText(file, 'chrome-css')).replace(/^\uFEFF/, '');
             if (!css.trim()) {
-                window.alert('TXT 文件内容为空。');
+                addToast('TXT 文件内容为空。', 'error');
                 return;
             }
-            onChange(css);
+            await (onSelectPreset ?? onChange)(css);
         } catch (error: any) {
-            window.alert(error?.message || '样式导入失败，请确认文件可以正常读取。');
+            addToast(error?.message || '样式导入失败，请确认文件可以正常读取。', 'error');
         } finally {
             event.target.value = '';
         }
     };
 
-    const handleTxtExport = async () => {
-        if (!value.trim()) {
-            window.alert('当前没有可导出的 CSS。');
-            return;
-        }
-        const date = new Date();
-        const dateKey = `${date.getFullYear()}${String(date.getMonth() + 1).padStart(2, '0')}${String(date.getDate()).padStart(2, '0')}`;
-        const fileName = `sullyos-whitebox-${dateKey}.txt`;
-        try {
-            await shareOrDownloadFile({
-                card: { kind: 'chrome-css', title: '白框样式' },
-                content: value,
-                fileName,
-                mimeType: 'text/plain;charset=utf-8',
-                shareTitle: 'SullyOS·糯米机 白框样式',
-            });
-        } catch (error: any) {
-            if (error?.name !== 'AbortError') window.alert('TXT 导出失败，请重试。');
+    const handleTxtExport = () => setExportMode('current');
+    const handleExport = () => setExportMode('batch');
+    const confirmShare=async()=>{
+        if(exportMode==='batch'){
+            const list=await Promise.all(custom.map(async item=>({...item,code:signedCss(await portableCssImages(item.code),item.name)})));
+            if(!await copyText(encodePresets(list)))throw Error('复制失败，请重试');
+            setExportNotice(`已复制 ${list.length} 套带署名的预设`);
+        }else{
+            const content=signedCss(await portableCssImages(value),'白框样式');const author=readCssAttribution(content)!.credit;
+            await shareOrDownloadFile({card:{kind:'chrome-css',title:'白框样式',author},content,fileName:'sullyos-whitebox.css',mimeType:'text/css;charset=utf-8',shareTitle:'SullyOS·糯米机 白框样式'});
         }
     };
-
-    const handleExport = async () => {
-        if (!custom.length) { window.alert('还没有「我的预设」可导出。'); return; }
-        const ok = await copyText(encodePresets(custom));
-        window.alert(ok ? `已复制 ${custom.length} 套预设的导出码到剪贴板，发给别人或换机粘贴导入即可。` : '复制失败，请重试。');
-    };
-    const handleImport = () => {
-        if (typeof window === 'undefined') return;
-        const code = window.prompt('粘贴预设导出码（SULLYCSS1:...）：', '')?.trim();
-        if (!code) return;
-        importPresetCode(code);
-    };
+    const handleImport = () => setInlineInput({ kind: 'import', text: '' });
     const importPresetCode = (code: string) => {
         let incoming: Preset[] = [];
-        try { incoming = decodePresets(code); } catch { window.alert('导出码无法识别，请确认完整粘贴。'); return; }
-        if (!incoming.length) { window.alert('没解析到有效预设。'); return; }
+        try { incoming = decodePresets(code); } catch { addToast('导出码无法识别，请确认完整粘贴。', 'error'); return; }
+        if (!incoming.length) { addToast('没解析到有效预设。', 'error'); return; }
         // 同名覆盖，其余追加
         const map = new Map(custom.map((p) => [p.name, p] as const));
         incoming.forEach((p) => map.set(p.name, p));
         commitCustom(Array.from(map.values()));
-        window.alert(`已导入 ${incoming.length} 套预设。`);
+        addToast(`已导入 ${incoming.length} 套预设。`, 'success');
     };
 
     const cardCls = 'group relative h-14 w-[78px] shrink-0 overflow-hidden rounded-xl border border-black/5 shadow-sm transition-all hover:-translate-y-0.5 hover:shadow-md active:scale-95';
@@ -393,13 +349,55 @@ const ChromeCssEditor: React.FC<{ value: string; onChange: (css: string) => void
 
     return (
         <div className="space-y-4">
+            {exportNotice&&<p role="status">{exportNotice}</p>}
+            {exportMode&&<BeautyConfirmDialog title="带上作者署名" confirm={exportMode==='batch'?'复制预设':'分享 CSS'} onClose={()=>setExportMode(null)} onConfirm={confirmShare}><p>已有署名会原样保留。为没有署名的样式填写作者名称。</p><label>作者署名<input maxLength={60} value={exportCredit} onChange={e=>setExportCredit(e.target.value)}/></label></BeautyConfirmDialog>}
+            {pendingDeletePreset && (
+                <BeautyConfirmDialog
+                    title={`删除预设「${pendingDeletePreset.name}」？`}
+                    confirm="删除"
+                    danger
+                    onClose={() => setPendingDeletePreset(null)}
+                    onConfirm={async () => {
+                        commitCustom(custom.filter((p) => p.name !== pendingDeletePreset.name));
+                    }}
+                >
+                    <p>删除后无法从「我的预设」恢复。</p>
+                </BeautyConfirmDialog>
+            )}
+            {pendingApply && (
+                <BeautyConfirmDialog
+                    title={`套用「${pendingApply.name}」覆盖当前 CSS？`}
+                    confirm="覆盖套用"
+                    onClose={() => setPendingApply(null)}
+                    onConfirm={async () => {
+                        await (onSelectPreset ?? onChange)(pendingApply.code);
+                    }}
+                >
+                    <p>{onSelectPreset?'将使用这套白框的样式。未设置的气泡、头像位置和时间戳会恢复默认。':'当前编辑器里的白框 CSS 将被这套预设替换。'}</p>
+                </BeautyConfirmDialog>
+            )}
+            {confirmClearOpen && (
+                <BeautyConfirmDialog
+                    title="清空当前白框 CSS？"
+                    confirm="清空"
+                    danger
+                    onClose={() => setConfirmClearOpen(false)}
+                    onConfirm={async () => {
+                        onChange('');
+                    }}
+                >
+                    <p>编辑器里当前的白框 CSS 代码将被清空。</p>
+                </BeautyConfirmDialog>
+            )}
+
+            <details className="mb-4 text-slate-600" onToggle={event=>setPreviewOpen(event.currentTarget.open)}><summary className="cursor-pointer text-sm text-slate-600 py-2">预览完整聊天 · 虚构示例</summary>{previewOpen&&<BeautyPresetPreview data={previewPack}/>}</details>
             {/* 需要灵感：复制提示词给 AI */}
             <button onClick={handleCopyPrompt}
-                className="flex w-full items-center gap-2.5 rounded-2xl border border-indigo-100 bg-gradient-to-r from-indigo-50 to-violet-50 px-3.5 py-3 text-left transition-all hover:from-indigo-100 hover:to-violet-100 active:scale-[0.99]">
+                className="flex w-full items-center gap-2.5 rounded-2xl border border-primary/20 bg-primary/5 px-3.5 py-3 text-left transition-all hover:bg-primary/10 active:scale-[0.99]">
                 <span className="text-lg leading-none">{copied ? '✓' : '🪄'}</span>
                 <span className="min-w-0">
-                    <span className="block text-[12px] font-bold text-indigo-700">{copied ? '已复制！丢给任意 AI 即可' : '让 AI 帮你写一套'}</span>
-                    <span className="block text-[10px] leading-snug text-indigo-400">复制提示词 → 发给任何 AI，说出你想要的风格，把它给的 CSS 粘回来</span>
+                    <span className="block text-[12px] font-bold text-primary">{copied ? '已复制！丢给任意 AI 即可' : '让 AI 帮你写一套'}</span>
+                    <span className="block text-[10px] leading-snug text-slate-500">复制提示词 → 发给任何 AI，说出你想要的风格，把它给的 CSS 粘回来</span>
                 </span>
             </button>
 
@@ -408,7 +406,7 @@ const ChromeCssEditor: React.FC<{ value: string; onChange: (css: string) => void
                 <div className="mb-2 text-[11px] font-bold text-slate-500">内置风格 <span className="font-normal text-slate-400">· 点一下套用</span></div>
                 <div className="flex flex-wrap gap-2">
                     {PRESETS.map((p) => (
-                        <button key={p.name} onClick={() => onChange(p.code)} title={p.name} className={cardCls}>
+                        <button key={p.name} onClick={() => applyPreset(p.name, p.code)} title={p.name} className={cardCls}>
                             <span className="absolute inset-0" style={{ background: p.swatch }} />
                             <span className={cardLabelCls} style={{ background: 'linear-gradient(to top, rgba(0,0,0,.5), transparent)' }}>{p.name}</span>
                         </button>
@@ -424,60 +422,109 @@ const ChromeCssEditor: React.FC<{ value: string; onChange: (css: string) => void
                         <input ref={presetImageRef} type="file" accept=".png,.txt,image/png,text/plain" hidden onChange={async event => {
                             const file = event.target.files?.[0]; event.target.value = ''; if (!file) return;
                             try { importPresetCode(await readShareText(file, 'chrome-presets')); }
-                            catch (error: any) { window.alert(error?.message || '预设导入失败'); }
+                            catch (error: any) { addToast(error?.message || '预设导入失败', 'error'); }
                         }} />
-                        <button onClick={() => presetImageRef.current?.click()} className="rounded-md px-2 py-1 text-[10px] font-semibold text-indigo-500">图片导入</button>
+                        <button onClick={() => presetImageRef.current?.click()} className="rounded-md px-2 py-1 text-[10px] font-semibold text-primary hover:bg-primary/10 disabled:text-slate-300 disabled:hover:bg-transparent">图片导入</button>
                         <button disabled={!custom.length} onClick={async () => {
                             try { await shareOrDownloadFile({ content: encodePresets(custom), fileName: '白框预设集.txt', mimeType: 'text/plain', card: { kind: 'chrome-presets', title: '白框预设集' } }); }
-                            catch (error: any) { window.alert(error?.message || '预设导出失败'); }
-                        }} className="rounded-md px-2 py-1 text-[10px] font-semibold text-indigo-500 disabled:opacity-30">图片分享</button>
-                        <button onClick={handleImport} className="rounded-md px-2 py-1 text-[10px] font-semibold text-slate-400 hover:bg-slate-100 hover:text-slate-600">导入</button>
-                        <button onClick={handleExport} disabled={!custom.length} className={`rounded-md px-2 py-1 text-[10px] font-semibold ${custom.length ? 'text-slate-400 hover:bg-slate-100 hover:text-slate-600' : 'text-slate-300'}`}>导出</button>
+                            catch (error: any) { addToast(error?.message || '预设导出失败', 'error'); }
+                        }} className="rounded-md px-2 py-1 text-[10px] font-semibold text-primary hover:bg-primary/10 disabled:text-slate-300 disabled:hover:bg-transparent">图片分享</button>
+                        <button onClick={handleImport} className="rounded-md px-2 py-1 text-[10px] font-semibold text-primary hover:bg-primary/10 disabled:text-slate-300 disabled:hover:bg-transparent">导入</button>
+                        <button onClick={handleExport} disabled={!custom.length} className="rounded-md px-2 py-1 text-[10px] font-semibold text-primary hover:bg-primary/10 disabled:text-slate-300 disabled:hover:bg-transparent">导出</button>
                     </div>
                 </div>
                 <div className="flex flex-wrap gap-2">
                     {custom.map((p) => (
                         <div key={p.name} className={cardCls}>
-                            <button onClick={() => onChange(p.code)} title={p.name} className="absolute inset-0">
+                            <button onClick={() => applyPreset(p.name, p.code)} title={p.name} className="absolute inset-0">
                                 <span className="absolute inset-0" style={{ background: extractSwatch(p.code) }} />
                                 <span className={cardLabelCls} style={{ background: 'linear-gradient(to top, rgba(0,0,0,.5), transparent)' }}>{p.name}</span>
                             </button>
-                            <button onClick={() => handleDeletePreset(p.name)} title="删除"
+                            <button onClick={() => handleDeletePreset(p)} title="删除"
                                 className="absolute right-1 top-1 flex h-4 w-4 items-center justify-center rounded-full bg-black/45 text-[10px] leading-none text-white opacity-80 hover:bg-rose-500">×</button>
                         </div>
                     ))}
                     {/* 保存当前为预设 */}
                     <button onClick={handleSavePreset} disabled={!value.trim()} title={value.trim() ? '把当前 CSS 存为预设' : '先写点 CSS'}
-                        className={`flex h-14 w-[78px] shrink-0 flex-col items-center justify-center gap-0.5 rounded-xl border border-dashed text-[10px] font-bold transition-all active:scale-95 ${value.trim() ? 'border-emerald-300 text-emerald-600 hover:bg-emerald-50' : 'border-slate-200 text-slate-300'}`}>
+                        className={`flex h-14 w-[78px] shrink-0 flex-col items-center justify-center gap-0.5 rounded-xl border border-dashed text-[10px] font-bold transition-all active:scale-95 ${value.trim() ? 'border-primary/40 text-primary hover:bg-primary/5' : 'border-slate-200 text-slate-300'}`}>
                         <span className="text-lg leading-none">＋</span>存当前
                     </button>
                 </div>
+                {inlineInput && (
+                    <div className="mt-2 flex items-center gap-1.5">
+                        <input
+                            autoFocus
+                            value={inlineInput.text}
+                            onChange={(e) => setInlineInput({ ...inlineInput, text: e.target.value })}
+                            onKeyDown={(e) => { if (e.key === 'Enter') submitInlineInput(); else if (e.key === 'Escape') setInlineInput(null); }}
+                            placeholder={inlineInput.kind === 'save' ? '预设名称（所有角色通用）' : '粘贴预设导出码'}
+                            className="min-w-0 flex-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-base text-slate-800 placeholder:text-slate-400 outline-none focus:border-primary/50"
+                        />
+                        <button onClick={submitInlineInput} className="shrink-0 rounded-xl bg-primary px-3 py-1.5 text-xs font-semibold text-white">{inlineInput.kind === 'save' ? '保存' : '导入'}</button>
+                        <button onClick={() => setInlineInput(null)} className="shrink-0 rounded-xl bg-slate-100 px-3 py-1.5 text-xs font-semibold text-slate-600">取消</button>
+                    </div>
+                )}
             </div>
 
             {/* CSS 代码区 */}
             <div>
                 <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                     <span className="text-[11px] font-bold text-slate-500">CSS 代码 <span className="font-normal text-slate-400">· 可手改 / 粘贴</span></span>
-                    <div className="flex items-center gap-1">
-                        <FileOrImageImport onChange={handleTxtImport} className="rounded-lg px-2 py-1 text-[10px] font-semibold text-indigo-500 hover:bg-indigo-50" />
-                        <button onClick={handleTxtExport} disabled={!value.trim()} className={`rounded-lg px-2 py-1 text-[10px] font-semibold ${value.trim() ? 'text-indigo-500 hover:bg-indigo-50' : 'text-slate-300'}`}>导出分享</button>
-                        {value && <button onClick={() => onChange('')} className="rounded-lg px-2 py-1 text-[10px] font-semibold text-rose-400 hover:bg-rose-50 hover:text-rose-500">清空</button>}
+                    <div className="flex flex-wrap items-center gap-1">
+                        <button
+                            type="button"
+                            onClick={(e) => openExpanded(true, e.currentTarget)}
+                            aria-label="搜索白框 CSS"
+                            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[10px] font-semibold text-slate-600 hover:bg-slate-100"
+                        >
+                            <MagnifyingGlass size={12} aria-hidden="true" />
+                            <span>搜索</span>
+                        </button>
+                        <button
+                            type="button"
+                            onClick={(e) => openExpanded(false, e.currentTarget)}
+                            aria-label="放大编辑白框 CSS"
+                            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[10px] font-semibold text-slate-600 hover:bg-slate-100"
+                        >
+                            <ArrowsOutSimple size={12} aria-hidden="true" />
+                            <span>放大</span>
+                        </button>
+                        <FileOrImageImport onChange={handleTxtImport} className="rounded-lg px-2 py-1 text-[10px] font-semibold text-primary hover:bg-primary/10" />
+                        <button onClick={handleTxtExport} disabled={!value.trim()} className={`rounded-lg px-2 py-1 text-[10px] font-semibold ${value.trim() ? 'text-primary hover:bg-primary/10' : 'text-slate-300'}`}>导出分享</button>
+                        {value && <button onClick={() => setConfirmClearOpen(true)} className="rounded-lg px-2 py-1 text-[10px] font-semibold text-red-500 hover:bg-red-50">清空</button>}
                     </div>
                 </div>
                 <textarea
                     value={value}
-                    onChange={(e) => onChange(e.target.value)}
+                    onSelect={(e) => {
+                        if (!hasEmbeddedImages) expandSelectionRef.current = [e.currentTarget.selectionStart, e.currentTarget.selectionEnd];
+                    }}
+                    onChange={(e) => {
+                        if (!hasEmbeddedImages) expandSelectionRef.current = [e.target.selectionStart, e.target.selectionEnd];
+                        onChange(e.target.value);
+                    }}
                     placeholder={'/* 点上面任一套，或在这里直接写 / 粘贴 CSS */\n.sully-chat-header{\n  background: linear-gradient(135deg,#ffe3ef,#f1e7ff) !important;\n  border-bottom: none !important;\n}'}
                     spellCheck={false}
                     rows={8}
                     className="w-full resize-y rounded-2xl border border-slate-700 bg-slate-900 p-4 font-mono text-xs leading-relaxed text-slate-200 outline-none focus:border-primary/50 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
                 />
                 <div className="mt-1.5 text-[10px] leading-relaxed text-slate-400">
-                    可用选择器：<code className="rounded bg-slate-100 px-1 text-slate-500">.sully-chat-header / -avatar / -name / -buffs / -token / -trigger / -back / -status / -inputbar / -panel / -root</code>
+                    可用选择器：<code className="rounded bg-slate-100 px-1 text-slate-500">.sully-chat-header / -avatar / -name / -buffs / -token / -trigger / -back / -status / -time-divider / -timestamp / -inputbar / -panel / -root</code>
                 </div>
                 <div className="mt-1 text-[10px] leading-relaxed text-slate-400">
                     日程修改动效：<code className="rounded bg-slate-100 px-1 text-slate-500">.sully-schedule-change / -head / -mark / -kicker / -list / -row / -time / -before / -arrow / -after / -shine</code>
                 </div>
+                <CssCodeExpandModal
+                    open={expandState.open}
+                    value={value}
+                    onChange={onChange}
+                    onClose={closeExpanded}
+                    title="白框 CSS"
+                    placeholder={'/* 点上面任一套，或在这里直接写 / 粘贴 CSS */\n.sully-chat-header{\n  background: linear-gradient(135deg,#ffe3ef,#f1e7ff) !important;\n  border-bottom: none !important;\n}'}
+                    tone="dark"
+                    focusSearchOnOpen={expandState.focusSearch}
+                    initialSelection={hasEmbeddedImages ? null : expandSelectionRef.current}
+                />
             </div>
         </div>
     );

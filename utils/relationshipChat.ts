@@ -8,6 +8,8 @@ import { ContextBuilder, type CharacterContextInput, type ContextMessage } from 
 import { injectMemoryPalace } from './memoryPalace/pipeline';
 import { DB } from './db';
 import { safeResponseJson } from './safeApi';
+import { phoneTranscriptToText } from './phoneTranscript';
+import type { ApiCallMeta } from './apiCallLog';
 
 export interface MiniApiConfig {
     baseUrl: string;
@@ -129,16 +131,17 @@ export function applyRealConversationToPhoneState(
     current: CharacterProfile['phoneState'],
     result: {
         partnerName: string; partnerCharId: string; detail: string; delta: number;
-        partnerNote?: string; learnedNew?: string; seedIdentity?: string;
+        partnerNote?: string; learnedNew?: string; previousIdentity?: string; newIdentity?: string;
         timestamp: number; recordId: string; systemMessageId?: number;
     },
 ): { phoneState: NonNullable<CharacterProfile['phoneState']>; broadcast: string } {
     const matchesPartner = (c: PhoneContact) => c.linkedCharId === result.partnerCharId
         || normName(c.name) === normName(result.partnerName);
-    const hadContact = current?.contacts?.some(matchesPartner);
+    const existingContact = current?.contacts?.find(matchesPartner);
     let contacts = upsertContact(current?.contacts || [], {
-        name: result.partnerName, kind: 'real', linkedCharId: result.partnerCharId,
-        note: result.partnerNote, identity: hadContact ? undefined : result.seedIdentity,
+        name: existingContact?.name ?? result.partnerName, kind: 'real', linkedCharId: result.partnerCharId,
+        note: result.partnerNote,
+        identity: existingContact?.identity === result.previousIdentity ? result.newIdentity : undefined,
         lastInteraction: result.timestamp,
     });
     const contactId = contacts.find(matchesPartner)!.id;
@@ -182,10 +185,10 @@ export function applyRealConversationToPhoneState(
  * - text: 剥掉前缀后的正文
  * 空行被跳过。首行若无前缀，默认归为「对方」。
  */
-export function parseTranscript(detail: string, firstUnprefixedIsMe = false): { isMe: boolean; text: string }[] {
+export function parseTranscript(detail: unknown, firstUnprefixedIsMe = false): { isMe: boolean; text: string }[] {
     const out: { isMe: boolean; text: string }[] = [];
     let lastIsMe = firstUnprefixedIsMe; // 首行无前缀时的兜底归属（续写时可指定「下一个该谁说」）
-    for (const raw of (detail || '').split('\n')) {
+    for (const raw of phoneTranscriptToText(detail).split('\n')) {
         const line = raw.trim();
         if (!line) continue;
         const m = line.match(/^(我|对方|Me|Them)\s*[:：]\s*(.*)$/);
@@ -221,25 +224,31 @@ export function flipTranscript(detail: string): string {
 //  LLM 调用
 // ============================================================
 
-async function chatCompletion(
-    api: MiniApiConfig,
+async function chatCompletion(api: MiniApiConfig,
     userContent: string,
     temperature = 0.85,
-    characterContext?: CharacterContextInput,
+    characterContext?: Omit<CharacterContextInput, 'scene'>,
     history: ContextMessage[] = [],
+    meta?: ApiCallMeta,
 ): Promise<string> {
     const res = await fetch(`${api.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${api.apiKey}` },
         body: JSON.stringify({
             model: api.model,
-            messages: characterContext ? ContextBuilder.buildCharacterRequest(characterContext, [
+            messages: characterContext ? (await ContextBuilder.buildCharacterRequest({ ...characterContext, scene: 'group.charPrivate' }, [
                 { role: 'system', content: userContent }, ...history,
                 { role: 'user', content: '请按上述要求继续。' },
-            ]) : [{ role: 'user', content: userContent }],
+            ])) : [{ role: 'user', content: userContent }],
             temperature,
         }),
-    });
+        __sullyMeta: {
+            appId: 'checkphone',
+            appName: '查手机',
+            ...(characterContext?.char ? { charId: characterContext.char.id, charName: characterContext.char.name } : {}),
+            ...meta,
+        },
+    } as RequestInit);
     if (!res.ok) throw new Error(`LLM ${res.status}`);
     const data = await safeResponseJson(res);
     return (data?.choices?.[0]?.message?.content || '').trim();
@@ -266,11 +275,10 @@ async function recentContextText(
  * 按需注入记忆宫殿，query=对方的人名（用户指定的输入契约），返回 buildCoreContext 结果。
  * 记忆宫殿关闭时自动跳过（injectMemoryPalace 内部已 guard）。
  */
-async function buildSpeakerContext(
-    speaker: CharacterProfile,
+async function buildSpeakerContext(speaker: CharacterProfile,
     user: UserProfile,
     otherName: string,
-): Promise<CharacterContextInput> {
+): Promise<Omit<CharacterContextInput, 'scene'>> {
     try {
         if (speaker.memoryPalaceEnabled) {
             const recent = await loadCharacterContextMessages(speaker);
@@ -300,6 +308,7 @@ async function lastUserInteractionTs(charId: string): Promise<number | undefined
  */
 export async function summarizeConversation(p: {
     api: MiniApiConfig;
+    speakerId?: string;
     speakerName: string;
     otherName: string;
     transcript: string;
@@ -311,7 +320,11 @@ ${p.transcript}
 """
 请用**第一人称、带你自己的主观色彩**，把这段聊天浓缩成一段你自己的记忆/印象（3-5 句）：你们聊了什么、你当时的感受和判断、对 TA 的看法有没有变化。只输出这段记忆本身，别加「我:」之类前缀、别解释、别旁白。`;
     try {
-        const out = await chatCompletion(p.api, prompt, 0.7);
+        const out = await chatCompletion(p.api, prompt, 0.7, undefined, [], {
+            ...(p.speakerId ? { charId: p.speakerId } : {}),
+            charName: p.speakerName,
+            purpose: '关系记忆整理',
+        });
         return out.replace(/^[「"']|[」"']$/g, '').trim();
     } catch {
         return '';
@@ -329,6 +342,8 @@ export interface RealConversationResult {
     aLearnedNew: string;
     /** B 这次新了解到的关于 A 的认识；无则空串 */
     bLearnedNew: string;
+    aNewIdentity?: string;
+    bNewIdentity?: string;
 }
 
 interface RunRealConversationParams {
@@ -344,6 +359,8 @@ interface RunRealConversationParams {
     rounds?: number;
     /** 续写时已有的 A 视角脚本（"我"=A） */
     existingDetail?: string;
+    aContact?: Pick<PhoneContact, 'identity' | 'identityManual'>;
+    bContact?: Pick<PhoneContact, 'identity' | 'identityManual'>;
     aNote?: string;
     bNote?: string;
     /** A 目前对 B 已有的「了解」（印象，未必属实） */
@@ -354,6 +371,37 @@ interface RunRealConversationParams {
     aSummary?: string;
     /** B 的聊天话题盒 */
     bSummary?: string;
+}
+
+export function parseRealConversationReply(raw: string, selfName: string) {
+    let delta = 0;
+    const learnedParts: string[] = [];
+    let text = raw.replace(/\[\[\s*Δ?\s*[:：]?\s*([+-]?\d+)\s*\]\]/g, (_m, n) => {
+        delta += parseInt(n, 10) || 0;
+        return '';
+    });
+    text = text.replace(/\[\[\s*了解\s*[:：]\s*([\s\S]*?)\]\]/g, (_m, s) => {
+        const t = String(s).trim();
+        if (t) learnedParts.push(t);
+        return '';
+    });
+    let identity: string | undefined;
+    text = text.replace(/\[\[\s*备注名\s*[:：]\s*([^\]\r\n]*)\]\]/g, (_, value: string) => {
+        const name = value.trim();
+        if (name && name.length <= 60) identity = name;
+        return '';
+    });
+    text = text
+        .replace(/^[「"']|[」"']$/g, '')
+        .replace(new RegExp(`^\\s*(我|${selfName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})\\s*[:：]\\s*`), '')
+        .trim();
+    return { text, identity, delta: Math.max(-20, Math.min(20, delta)), learned: learnedParts.join('；') };
+}
+
+function identityPrompt(contact: RunRealConversationParams['aContact'], current?: string): string {
+    const name = current ?? contact?.identity;
+    const summary = name ? `你通讯录里给对方的备注名是「${name}」。` : '你通讯录里目前用对方的本名。';
+    return contact?.identityManual ? summary : summary + '若当前关系或这次交谈让你想改称呼，可在正文后另起一行写 [[备注名:新称呼]]（60 字以内）。沿用原称呼时省略。';
 }
 
 /**
@@ -382,28 +430,10 @@ export async function runRealConversation(
         }
     }
 
-    // 从一段回复里抽出 [[Δ:+N]] 好感变化 + [[了解:…]] 新认识，剥掉这些标记，再去掉可能的「名字:」前缀
-    const extract = (raw: string, selfName: string): { text: string; delta: number; learned: string } => {
-        let delta = 0;
-        const learnedParts: string[] = [];
-        let text = raw.replace(/\[\[\s*Δ?\s*[:：]?\s*([+-]?\d+)\s*\]\]/g, (_m, n) => {
-            delta += parseInt(n, 10) || 0;
-            return '';
-        });
-        text = text.replace(/\[\[\s*了解\s*[:：]\s*([\s\S]*?)\]\]/g, (_m, s) => {
-            const t = String(s).trim();
-            if (t) learnedParts.push(t);
-            return '';
-        });
-        text = text
-            .replace(/^[「"']|[」"']$/g, '')
-            .replace(new RegExp(`^\\s*(我|${selfName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})\\s*[:：]\\s*`), '')
-            .trim();
-        return { text, delta: Math.max(-20, Math.min(20, delta)), learned: learnedParts.join('；') };
-    };
-
     let aDelta = 0;
     let bDelta = 0;
+    let aNewIdentity: string | undefined;
+    let bNewIdentity: string | undefined;
     let aLearnedNew = '';
     let bLearnedNew = '';
 
@@ -454,15 +484,24 @@ ${turns.length ? '见独立消息历史。' : '（还没开始，由你起头）
 
 任务：以「${a.name}」的身份，发给「${b.name}」接下来的消息（3-6 句、可连发几条，IM 风格，信息量够）。
 只输出消息正文，不要加「${a.name}:」之类前缀，不要解释、不要旁白。
+${identityPrompt(p.aContact, aNewIdentity)}
 然后另起一行，用 [[Δ:+N]] 标注说完这段后你对 TA 的好感变化（N 为 -20~20 的整数，没变化写 [[Δ:0]]）。
 如果这次交流让你对「${b.name}」**有了新的认识**（TA 是谁、什么身份、在意什么、透露了什么关键信息——记住这些只是 TA 自己说的、**未必是真的**，写成你的判断），再另起一行用 [[了解:一句话]] 记下来；没有新认识就别写这一行。`;
         let aRaw = '';
         try {
-            aRaw = await chatCompletion(api, aPrompt, 0.85, ctxA, turns.map(t => ({ role: t.speaker === 'A' ? 'assistant' : 'user', content: t.text })));
+            aRaw = await chatCompletion(
+                api,
+                aPrompt,
+                0.85,
+                ctxA,
+                turns.map(t => ({ role: t.speaker === 'A' ? 'assistant' : 'user', content: t.text })),
+                { charId: a.id, charName: a.name, purpose: '跨角色私聊互动' },
+            );
         } catch {
             break;
         }
-        const aParsed = extract(aRaw, a.name);
+        const aParsed = parseRealConversationReply(aRaw, a.name);
+        if (aParsed.text && aParsed.identity && !p.aContact?.identityManual) aNewIdentity = aParsed.identity;
         aDelta += aParsed.delta;
         if (aParsed.learned) aLearnedNew = appendLearned(aLearnedNew, aParsed.learned);
         if (aParsed.text) turns.push({ speaker: 'A', text: aParsed.text });
@@ -507,15 +546,24 @@ ${p.bSummary ? '最近的对话' : '对话记录'}（"${b.name}:" 是你，"${a.
 
 任务：以「${b.name}」的身份回复「${a.name}」（3-6 句、可连发几条，IM 风格，信息量够）。
 只输出回复正文，不要前缀，不要解释、不要旁白。
+${identityPrompt(p.bContact, bNewIdentity)}
 然后另起一行，用 [[Δ:+N]] 标注回完这段后你对 TA 的好感变化（N 为 -20~20 的整数，没变化写 [[Δ:0]]）。
 如果这次交流让你对「${a.name}」**有了新的认识**（TA 是谁、身份、在意什么、透露了什么——记住只是 TA 自己说的、**未必为真**，写成你的判断），再另起一行用 [[了解:一句话]] 记下来；没有就别写。`;
         let bRaw = '';
         try {
-            bRaw = await chatCompletion(api, bPrompt, 0.85, ctxB, turns.map(t => ({ role: t.speaker === 'B' ? 'assistant' : 'user', content: t.text })));
+            bRaw = await chatCompletion(
+                api,
+                bPrompt,
+                0.85,
+                ctxB,
+                turns.map(t => ({ role: t.speaker === 'B' ? 'assistant' : 'user', content: t.text })),
+                { charId: b.id, charName: b.name, purpose: '跨角色私聊互动' },
+            );
         } catch {
             break;
         }
-        const bParsed = extract(bRaw, b.name);
+        const bParsed = parseRealConversationReply(bRaw, b.name);
+        if (bParsed.text && bParsed.identity && !p.bContact?.identityManual) bNewIdentity = bParsed.identity;
         bDelta += bParsed.delta;
         if (bParsed.learned) bLearnedNew = appendLearned(bLearnedNew, bParsed.learned);
         if (bParsed.text) turns.push({ speaker: 'B', text: bParsed.text });
@@ -534,6 +582,8 @@ ${p.bSummary ? '最近的对话' : '对话记录'}（"${b.name}:" 是你，"${a.
     return {
         aDetail,
         bDetail,
+        aNewIdentity,
+        bNewIdentity,
         aDelta: Math.max(-20, Math.min(20, aDelta)),
         bDelta: Math.max(-20, Math.min(20, bDelta)),
         aLearnedNew,
@@ -616,7 +666,14 @@ ${p.existingDetail ? `已经聊了：\n"""\n见独立消息历史。\n"""\n请�
 
     let out = '';
     try {
-        out = await chatCompletion(p.api, prompt, 0.9, ctxHost, exTurns.map(t => ({ role: t.isMe ? 'assistant' : 'user', content: t.text })));
+        out = await chatCompletion(
+            p.api,
+            prompt,
+            0.9,
+            ctxHost,
+            exTurns.map(t => ({ role: t.isMe ? 'assistant' : 'user', content: t.text })),
+            { charId: p.host.id, charName: p.host.name, purpose: '联系人私聊回复' },
+        );
     } catch {
         return { detail: p.existingDetail || '', learnedNew: '' };
     }

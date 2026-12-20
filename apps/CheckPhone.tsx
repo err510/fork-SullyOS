@@ -1,12 +1,13 @@
 import { loadCharacterContextMessages } from '../utils/chatContextRange';
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useOS } from '../context/OSContext';
 import { DB } from '../utils/db';
-import { CharacterProfile, PhoneEvidence, PhoneCustomApp, PhoneContact, PhoneSimLog, ConvTopic, AiSession, AiServiceKind, TavernCard, APIConfig } from '../types';
+import { CharacterProfile, PhoneEvidence, PhoneCustomApp, PhoneContact, PhoneSimLog, ConvTopic, AiSession, AiServiceKind, TavernCard, APIConfig, DialogueApiConfig } from '../types';
 import { ContextBuilder } from '../utils/context';
 import Modal from '../components/os/Modal';
+import { useConfirmDialog } from '../hooks/useConfirmDialog';
+import { useModalOpenMarker } from '../utils/modalOpenMarker';
 import TokenImg from '../components/os/TokenImg';
-import { useBlobRefUrl } from '../utils/blobRef';
 import { safeResponseJson, extractContent, extractJson } from '../utils/safeApi';
 import { injectMemoryPalace } from '../utils/memoryPalace/pipeline';
 import {
@@ -15,12 +16,16 @@ import {
     topicText, summarizeConversation, applyRealConversationToPhoneState,
 } from '../utils/relationshipChat';
 import PersonaSim, { LifeLog, generatePersonaScript } from './PersonaSim';
-import { usePersonaSim, personaSimStore } from '../utils/personaSimStore';
+import { usePersonaSim, usePersonaSimDeepLink, personaSimStore } from '../utils/personaSimStore';
+import { createPersonaSimLog, getPersonaSimBeatIndex } from '../utils/personaSimLog';
 import { getLastInnerState } from '../utils/emotionApply';
 import { trackEvent } from '../utils/analytics';
-import { buildPhoneEvidenceChatCard, normalizePhoneEvidence, phoneFieldToText } from '../utils/phoneEvidence';
+import { normalizePhoneEvidence, phoneFieldToText } from '../utils/phoneEvidence';
+import { normalizePhoneAiSession } from '../utils/phoneTranscript';
 import { CharacterGroupFilterBar, filterCharactersByGroup, GROUP_FILTER_ALL } from '../components/character/CharacterGroupFilter';
-import { getCheckPhoneApi, resolveCheckPhoneApi, setCheckPhoneApi } from '../utils/checkPhoneApi';
+import { getCheckPhoneApi, getRawCheckPhoneApiSlot, resolveCheckPhoneApi, setCheckPhoneApi } from '../utils/checkPhoneApi';
+import ApiSlotEditor from '../components/settings/ApiSlotEditor';
+import { useLocalBackHandler } from '../hooks/useLocalBackHandler';
 import {
     User, Phone, ChatCircleDots, ChatCircle, ShoppingBag, Hamburger, Compass, GearSix,
     Plus, SignOut, CaretLeft, CaretRight, Cloud, ImagesSquare, LockSimple, Package,
@@ -160,21 +165,10 @@ const TAVERN_STYLES: TavernStyle[] = [
 //   on every render, which remounted whole sub-app subtrees → list items kept
 //   re-playing their entrance animation (闪烁) and chat scroll snapped back.)
 // ============================================================
-const StatusStrip: React.FC = () => {
-    const clock = new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
-    return (
-        <div className="shrink-0" style={{ paddingTop: 'var(--safe-top)' }}>
-            <div className="h-9 flex justify-between px-6 items-center z-30 relative pt-2 text-white/70">
-            <span className="text-[12px] font-semibold tracking-tight tabular-nums">{clock}</span>
-            <div className="flex gap-1.5 items-center">
-                <svg viewBox="0 0 24 24" fill="currentColor" className="w-3 h-3"><path d="M2 22h3V10H2v12zm6 0h3V6H8v16zm6 0h3V2h-3v20zm6 0h3v-8h-3v8z" /></svg>
-                <svg viewBox="0 0 24 24" fill="currentColor" className="w-3 h-3"><path fillRule="evenodd" d="M1.371 8.143c5.858-5.857 15.356-5.857 21.213 0a.75.75 0 0 1 0 1.061l-.53.53a.75.75 0 0 1-1.06 0c-4.98-4.979-13.053-4.979-18.032 0a.75.75 0 0 1-1.06 0l-.53-.53a.75.75 0 0 1 0-1.06Zm3.182 3.182c4.1-4.1 10.749-4.1 14.85 0a.75.75 0 0 1 0 1.061l-.53.53a.75.75 0 0 1-1.062 0 8.25 8.25 0 0 0-11.667 0 .75.75 0 0 1-1.06 0l-.53-.53a.75.75 0 0 1 0-1.06Zm3.204 3.182a6 6 0 0 1 8.486 0 .75.75 0 0 1 0 1.061l-.53.53a.75.75 0 0 1-1.061 0 3.75 3.75 0 0 0-5.304 0 .75.75 0 0 1-1.06 0l-.53-.53a.75.75 0 0 1 0-1.06Zm3.182 3.182a1.5 1.5 0 0 1 2.122 0 .75.75 0 0 1 0 1.061l-.53.53a.75.75 0 0 1-1.061 0l-.53-.53a.75.75 0 0 1 0-1.06Z" clipRule="evenodd" /></svg>
-                <div className="w-5 h-2.5 border border-current rounded-[3px] relative px-px flex items-center"><div className="h-1.5 bg-current w-3/4 rounded-[1px]" /></div>
-            </div>
-            </div>
-        </div>
-    );
-};
+// 查手机深色页面的顶部留白：让开安全区和 SullyOS 状态栏。不画时间电量，免得和系统状态栏叠成两条、时间对不上。
+const StatusStrip: React.FC = () => (
+    <div className="shrink-0" data-statusbar-tone="light" style={{ height: 'calc(var(--chrome-top) + 0.5rem)' }} />
+);
 
 const TermHeader: React.FC<{ title: string; sub?: string; accent: string; onBack: () => void; right?: React.ReactNode }> =
     ({ title, sub, accent, onBack, right }) => (
@@ -268,17 +262,26 @@ const CheckPhone: React.FC = () => {
     const [selectPage, setSelectPage] = useState(0); // Target Device 选人界面的翻页（每页 6 人）
     const [selectGroupId, setSelectGroupId] = useState(GROUP_FILTER_ALL); // 选人界面的分组筛选
     const [showApiSettings, setShowApiSettings] = useState(false);
-    const [phoneApiConfig, setPhoneApiConfigState] = useState<APIConfig | null>(() => getCheckPhoneApi());
-    const [testingPhoneApi, setTestingPhoneApi] = useState(false);
-    const [phoneApiTestResult, setPhoneApiTestResult] = useState<string | null>(null);
+    const [rawPhoneSlot, setRawPhoneSlot] = useState<DialogueApiConfig | null>(() => getRawCheckPhoneApiSlot());
+    const [phoneApiConfig, setPhoneApiOverride] = useState<APIConfig | null>(() => getCheckPhoneApi());
     const effectiveApiConfig = resolveCheckPhoneApi(phoneApiConfig, apiConfig);
     const phoneApiFollowsDefault = !phoneApiConfig?.baseUrl;
+
+    useLocalBackHandler(() => {
+        if (showApiSettings) {
+            setShowApiSettings(false);
+            return true;
+        }
+        return false;
+    }, 80, showApiSettings);
 
     // Detail State
     const [selectedChatRecord, setSelectedChatRecord] = useState<PhoneEvidence | null>(null);
     const [selectedEvidenceRecord, setSelectedEvidenceRecord] = useState<PhoneEvidence | null>(null);
     const [evidenceBackAppId, setEvidenceBackAppId] = useState<string>('home');
     const [evidenceMenu, setEvidenceMenu] = useState<{ record: PhoneEvidence; backAppId: string } | null>(null);
+    const [evidenceSyncBusy, setEvidenceSyncBusy] = useState(false);
+    const evidenceSyncLock = useRef(false);
     const chatEndRef = useRef<HTMLDivElement>(null);
     const contactEndRef = useRef<HTMLDivElement>(null);
 
@@ -311,6 +314,7 @@ const CheckPhone: React.FC = () => {
 
     // Custom App Creation State
     const [showCreateModal, setShowCreateModal] = useState(false);
+    const [editingAppId, setEditingAppId] = useState<string | null>(null);
     const [newAppName, setNewAppName] = useState('');
     const [newAppIcon, setNewAppIcon] = useState('✨');
     const [newAppColor, setNewAppColor] = useState('#8b9cff');
@@ -343,14 +347,21 @@ const CheckPhone: React.FC = () => {
     });
 
     // 人格模拟：演出脚本在全局 store 后台生成，生成期间用户可离开查手机/切到别的 OS App
-    const sim = usePersonaSim();
+    const sim = usePersonaSim(targetChar?.id ?? '');
+    const simDeepLink = usePersonaSimDeepLink();
     const [showInner, setShowInner] = useState(false);
 
     // 二次确认弹窗：所有删除/移除/清空都先走这里
-    const [confirmState, setConfirmState] = useState<{
-        title: string; desc?: string; confirmLabel?: string; danger?: boolean; onConfirm: () => void;
-    } | null>(null);
-    const askConfirm = (opts: { title: string; desc?: string; confirmLabel?: string; danger?: boolean; onConfirm: () => void }) => setConfirmState(opts);
+    const { requestConfirm, confirmDialog } = useConfirmDialog();
+    useModalOpenMarker(showContactModal);
+    const askConfirm = (opts: { title: string; desc?: string; confirmLabel?: string; danger?: boolean; onConfirm: () => void }) => {
+        void requestConfirm({
+            title: opts.title,
+            message: opts.desc || '此操作无法撤销。',
+            confirmText: opts.confirmLabel || '确定',
+            variant: opts.danger ? 'danger' : 'warning',
+        }).then(ok => { if (ok) opts.onConfirm(); });
+    };
     // Messages 详情：长 transcript 默认只渲染最新 50 行，其余折叠
     const [transcriptExpanded, setTranscriptExpanded] = useState(false);
     // 联系人详情的对话预览同样：超 50 条折叠，点开看更早
@@ -359,10 +370,6 @@ const CheckPhone: React.FC = () => {
     // Swipe tracking for paging
     const touchStartX = useRef<number | null>(null);
     const touchStartY = useRef<number | null>(null);
-
-    // 桌面底图用的是角色的见面背景，字段里存的是 blobref 令牌（二进制在 IndexedDB）。
-    // 令牌塞不进 CSS url()，先在组件顶层解析成能用的地址；非令牌值原样透传。
-    const dateBackgroundUrl = useBlobRefUrl(targetChar?.dateBackground);
 
     // Derived state for evidence records
     const records = (targetChar?.phoneState?.records || []).map(normalizePhoneEvidence);
@@ -380,7 +387,8 @@ const CheckPhone: React.FC = () => {
         ))?.detail
         : undefined;
     // 智能体 App：偷看到的 AI 会话 / 角色卡
-    const aiSessions = targetChar?.phoneState?.aiAgent?.sessions || [];
+    const rawAiSessions = targetChar?.phoneState?.aiAgent?.sessions;
+    const aiSessions = useMemo(() => (rawAiSessions || []).map(normalizePhoneAiSession), [rawAiSessions]);
     const aiCards = targetChar?.phoneState?.aiAgent?.cards || [];
     // 详情页会话从 sessions 实时取（互动续写后自动跟随最新状态）
     const selectedAiSession = aiSessions.find(s => s.id === selectedAiSessionId) || null;
@@ -421,9 +429,16 @@ const CheckPhone: React.FC = () => {
     }, [characters]);
 
     useEffect(() => {
-        const sync = () => setPhoneApiConfigState(getCheckPhoneApi());
+        const sync = () => {
+            setRawPhoneSlot(getRawCheckPhoneApiSlot());
+            setPhoneApiOverride(getCheckPhoneApi());
+        };
         window.addEventListener('check-phone-api-changed', sync);
-        return () => window.removeEventListener('check-phone-api-changed', sync);
+        window.addEventListener('sully:api-preset-updated', sync);
+        return () => {
+            window.removeEventListener('check-phone-api-changed', sync);
+            window.removeEventListener('sully:api-preset-updated', sync);
+        };
     }, []);
 
     // Reset page scroll on navigation to prevent mobile layout shift
@@ -465,60 +480,11 @@ const CheckPhone: React.FC = () => {
         setEvidenceBackAppId('home');
         setPage(0);
     };
-
-    const apiHost = (url?: string) => {
-        try { return url ? new URL(url).host : '未配置'; }
-        catch { return url || '未配置'; }
-    };
-    const isSamePhoneApi = (config: APIConfig) => Boolean(phoneApiConfig)
-        && phoneApiConfig!.baseUrl === config.baseUrl
-        && phoneApiConfig!.model === config.model
-        && phoneApiConfig!.apiKey === config.apiKey;
-
-    const choosePhoneApi = (config: APIConfig | null) => {
-        setCheckPhoneApi(config);
-        setPhoneApiConfigState(config?.baseUrl ? config : null);
-        setPhoneApiTestResult(null);
-        addToast(config ? '查手机已切换到独立 API' : '查手机已改为跟随聊天默认', 'success');
-        trackEvent('切换查手机独立 API', { mode: config ? 'independent' : 'default' });
-    };
-
-    const testPhoneApi = async () => {
-        const config = effectiveApiConfig;
-        if (!config?.baseUrl || !config?.model) {
-            setPhoneApiTestResult('当前没有可用的 API');
-            return;
-        }
-        setTestingPhoneApi(true);
-        setPhoneApiTestResult(null);
-        try {
-            const response = await fetch(`${config.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${config.apiKey || 'sk-none'}`,
-                },
-                body: JSON.stringify({
-                    model: config.model,
-                    messages: [{ role: 'user', content: 'Hi' }],
-                    max_tokens: 5,
-                    stream: false,
-                }),
-            });
-            if (!response.ok) {
-                const detail = await response.text().catch(() => '');
-                setPhoneApiTestResult(`HTTP ${response.status}${detail ? `：${detail.slice(0, 80)}` : ''}`);
-                return;
-            }
-            const data = await safeResponseJson(response);
-            const reply = extractContent(data) || '';
-            setPhoneApiTestResult(`连接成功${reply ? ` · ${reply.slice(0, 24)}` : ''}`);
-        } catch (error: any) {
-            setPhoneApiTestResult(`连接失败：${error?.message || '网络错误'}`);
-        } finally {
-            setTestingPhoneApi(false);
-        }
-    };
+    useAppShortcut(ShortcutAppID.CheckPhone, intent => {
+        const target = characters.find(c => c.id === intent.characterId);
+        if (!target) { setView('select'); return; }
+        handleSelectChar(target); setActiveAppId(intent.entryId || 'home');
+    });
 
     const handleExitPhone = () => {
         setView('select');
@@ -596,6 +562,14 @@ const CheckPhone: React.FC = () => {
         addToast('记录已删除', 'success');
     };
 
+    const confirmDeleteRecord = (record: PhoneEvidence) => askConfirm({
+        title: '删除这条记录？',
+        desc: '删除后不可恢复，聊天里同步的卡片也会一并移除。',
+        confirmLabel: '删除',
+        danger: true,
+        onConfirm: () => { void handleDeleteRecord(record); },
+    });
+
     // 一键清空 Messages 归档里的全部聊天记录（含其在角色私聊里落的卡片）
     const handleClearAllChats = async () => {
         if (!targetChar) return;
@@ -660,41 +634,68 @@ const CheckPhone: React.FC = () => {
 
     const handleDeleteApp = (appId: string) => {
         if (!targetChar) return;
-        const newApps = (targetChar.phoneState?.customApps || []).filter(a => a.id !== appId);
-        updateCharacter(targetChar.id, {
-            phoneState: { records: targetChar.phoneState?.records || [], ...targetChar.phoneState, customApps: newApps }
+        const app = (targetChar.phoneState?.customApps || []).find(a => a.id === appId);
+        askConfirm({
+            title: `卸载「${app?.name || '该应用'}」？`,
+            desc: '将删除这个自定义应用及其设定。',
+            confirmLabel: '卸载',
+            danger: true,
+            onConfirm: () => {
+                updateCharacter(targetChar.id, (cur) => ({
+                    phoneState: {
+                        records: cur.phoneState?.records || [],
+                        ...cur.phoneState,
+                        customApps: (cur.phoneState?.customApps || []).filter(a => a.id !== appId),
+                    },
+                }));
+                addToast('App 已卸载', 'success');
+            },
         });
-        addToast('App 已卸载', 'success');
+    };
+
+    const openCustomAppEditor = (app?: PhoneCustomApp) => {
+        setEditingAppId(app?.id || null);
+        setNewAppName(app?.name || '');
+        setNewAppIcon(app?.icon || '✨');
+        setNewAppColor(app?.color || '#8b9cff');
+        setNewAppPrompt(app?.prompt || '');
+        setNewAppLayout(app?.layout || 'generic');
+        setShowCreateModal(true);
     };
 
     const handleCreateCustomApp = () => {
-        if (!targetChar || !newAppName || !newAppPrompt) return;
+        if (!targetChar || !newAppName.trim() || !newAppPrompt.trim()) return;
 
         const newApp: PhoneCustomApp = {
-            id: `app-${Date.now()}`,
-            name: newAppName,
+            id: editingAppId || `app-${Date.now()}`,
+            name: newAppName.trim(),
             icon: newAppIcon,
             color: newAppColor,
             prompt: newAppPrompt,
             layout: newAppLayout
         };
 
-        const currentApps = targetChar.phoneState?.customApps || [];
-        updateCharacter(targetChar.id, {
-            phoneState: { records: targetChar.phoneState?.records || [], ...targetChar.phoneState, customApps: [...currentApps, newApp] }
-        });
+        updateCharacter(targetChar.id, previous => ({
+            phoneState: {
+                records: [], ...previous.phoneState,
+                customApps: editingAppId
+                    ? (previous.phoneState?.customApps || []).map(app => app.id === editingAppId ? { ...app, ...newApp } : app)
+                    : [...(previous.phoneState?.customApps || []), newApp],
+            },
+        }));
 
         setShowCreateModal(false);
         setNewAppName('');
         setNewAppPrompt('');
         setNewAppLayout('generic');
         setPage(1);
-        addToast(`已安装 ${newAppName}`, 'success');
-        trackEvent('安装自定义 App', { layout: newAppLayout });
+        addToast(`已${editingAppId ? '保存' : '安装'} ${newAppName}`, 'success');
+        if (!editingAppId) trackEvent('安装自定义 App', { layout: newAppLayout });
     };
 
     // --- Core Generation Logic ---
     const handleGenerate = async (type: string, customPrompt?: string, layout?: LayoutId) => {
+
         if (!targetChar || !effectiveApiConfig.apiKey) {
             addToast('配置错误', 'error');
             return;
@@ -731,7 +732,7 @@ const CheckPhone: React.FC = () => {
                 ? rosterChars.map(c => {
                     const known = myContacts.find(k => k.linkedCharId === c.id);
                     const rel = known
-                        ? `；和机主的已知关系：${known.identity || '未标注'}${known.note ? `（备注：${known.note}）` : ''}`
+                        ? `；通讯录上次记录的称呼：${known.identity || '未标注'}${known.note ? `（备注：${known.note}）` : ''}`
                         : '；机主通讯录里暂无 TA（未必认识）';
                     return `- ${c.name}：${briefOf(c) || '（无公开设定）'}${rel}`;
                 }).join('\n')
@@ -748,7 +749,7 @@ ${rosterInfo}
 **真假甄别 + 关系判定（务必走心）**：
 - 联系人就是名单里的人 → "kind":"real"，"linkedName" 填名单里的**原名**；否则按人设虚构 → "kind":"npc"。
 - **关系必须贴合上面每个真实角色的设定与已知关系，别凭空安成「同事/老友」**。机主跟某人**根本不认识、或只是在某处（如「彼方」VR 世界）打过照面**，就如实标（如「彼方网友」「不太熟」「点头之交」），**不认识就别硬塞进通讯录**。
-- "identity" 写**机主对 TA 的称呼 / 关系备注**（如「学长」「前任」「彼方网友」「中间人」），要具体贴合来历、别只写真名——它会作为备注名显示。${fictionRule}`;
+- "identity" 写**机主对 TA 的称呼 / 关系备注**（如「学长」「前任」「彼方网友」「中间人」），要具体贴合来历、别只写真名——它会作为备注名显示。若最新互动明确改变了关系，请按当前时间线更新旧称呼；没有新依据就沿用。${fictionRule}`;
 
             let promptInstruction = "";
             let logPrefix = "";
@@ -816,15 +817,33 @@ ${realCharRule}
 
             const fullPrompt = `\n\n### [你和用户「${userProfile.name}」的最近聊天（仅背景参考）]\n${recentMsgs}\n\n${perspectiveLock}\n\n### [Task]\n${promptInstruction}\n请结合上面的「当前时间 / 距离上次联系」和人设调整生成内容的时间戳和情绪。如果很久没联系，记录可能是近期的独处状态；如果刚聊过，记录可能与聊天内容相关。`;
 
+            const purposeLabel = customPrompt
+                ? `生成自定义应用·${logPrefix || type}`
+                : ({
+                    chat: '生成聊天记录',
+                    contacts: '扫描通讯录联系人',
+                    call: '生成通话记录',
+                    order: '生成购物订单',
+                    delivery: '生成外卖记录',
+                    social: '生成朋友圈动态',
+                } as Record<string, string>)[type] || '生成手机应用数据';
+
             const response = await fetch(`${effectiveApiConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${effectiveApiConfig.apiKey}` },
                 body: JSON.stringify({
                     model: effectiveApiConfig.model,
-                    messages: ContextBuilder.buildCharacterRequest(characterContextInput, [{ role: "user", content: fullPrompt }]),
+                    messages: (await ContextBuilder.buildCharacterRequest({ ...characterContextInput, scene: 'apps.checkPhone' }, [{ role: "user", content: fullPrompt }])),
                     temperature: 0.8
-                })
-            });
+                }),
+                __sullyMeta: {
+                    appId: 'checkphone',
+                    appName: '查手机',
+                    charId: targetChar.id,
+                    charName: targetChar.name,
+                    purpose: purposeLabel,
+                },
+            } as RequestInit);
 
             if (!response.ok) throw new Error('API Error');
             const data = await safeResponseJson(response);
@@ -834,9 +853,6 @@ ${realCharRule}
             const json = extractJson(content) || [];
 
             const newRecordsToAdd: PhoneEvidence[] = [];
-
-            // 是否把查手机内容同步到私聊（默认开），关闭则只存本地、不进聊天/上下文
-            const pushToChat = targetChar.phoneState?.sendToChat !== false;
 
             // 人际关系：累积本轮甄别出的联系人（chat / contacts 两种生成都会喂这里）
             let contactsAcc: PhoneContact[] = [...(targetChar.phoneState?.contacts || [])];
@@ -889,27 +905,6 @@ ${realCharRule}
                         continue;
                     }
 
-                    let savedMsgId: number | undefined;
-                    if (pushToChat) {
-                        // 包装成上下文可读的漂亮卡片（phone_card），不再是古早的 [系统:...] 纯文本
-                        // 进角色上下文的措辞：第二人称讲「你自己手机里有啥」，不暗示用户在偷看
-                        const card = buildPhoneEvidenceChatCard({
-                            id: 'pending',
-                            type,
-                            title: recordTitle,
-                            detail: recordDetail,
-                            value: recordValue || undefined,
-                            timestamp: Date.now(),
-                        }, logPrefix);
-                        savedMsgId = await DB.saveMessage({
-                            charId: targetChar.id,
-                            role: 'assistant',
-                            type: 'phone_card',
-                            content: card.content,
-                            metadata: card.metadata,
-                        } as any);
-                    }
-
                     newRecordsToAdd.push({
                         id: `rec-${Date.now()}-${Math.random()}`,
                         type: type,
@@ -917,7 +912,6 @@ ${realCharRule}
                         detail: recordDetail,
                         value: recordValue || undefined,
                         timestamp: Date.now(),
-                        systemMessageId: savedMsgId,
                         contactId,
                     });
 
@@ -925,15 +919,11 @@ ${realCharRule}
                 }
             }
 
-            // 基于最新状态合并：生成是异步的，期间若有演出落库 simLogs，
-            // 用过期的 targetChar 快照覆盖会把 simLogs 等字段抹掉。
-            updateCharacter(targetChar.id, (cur) => ({
-                phoneState: {
-                    ...cur.phoneState,
-                    records: [...(cur.phoneState?.records || []), ...newRecordsToAdd],
-                    ...(isContactBearing ? { contacts: contactsAcc } : {}),
-                }
-            }));
+            // Phone records and their chat cards commit together, even after this page unmounts.
+            await DB.savePhoneGeneration(targetChar.id, {
+                records: newRecordsToAdd,
+                ...(isContactBearing ? { contacts: contactsAcc, baseContacts: targetChar.phoneState?.contacts || [] } : {}),
+            }, logPrefix);
 
             if (type === 'contacts') {
                 addToast(`已扫描 ${contactsAcc.length} 位联系人`, 'success');
@@ -943,7 +933,7 @@ ${realCharRule}
 
         } catch (e: any) {
             console.error(e);
-            addToast('解析失败，请重试', 'error');
+            addToast(e?.message || '生成或保存失败，请重试', 'error');
         } finally {
             setIsLoading(false);
         }
@@ -957,16 +947,23 @@ ${realCharRule}
     // ============================================================
 
     // 裸 LLM 调用（智能体生成 / 互动续写共用）
-    const callLLM = async (prompt: string, temperature = 0.85, withCharacter = true): Promise<string> => {
+    const callLLM = async (prompt: string, temperature = 0.85, withCharacter = true, purpose = '查手机AI生成'): Promise<string> => {
         const recent = withCharacter && targetChar ? await loadCharacterContextMessages(targetChar) : [];
-        const messages = withCharacter && targetChar ? ContextBuilder.buildCharacterRequest({
+        const messages = withCharacter && targetChar ? (await ContextBuilder.buildCharacterRequest({
+            scene: 'apps.checkPhone',
             char: targetChar, user: userProfile, timeOptions: { lastInteractionTs: recent[recent.length - 1]?.timestamp },
-        }, [{ role: 'user', content: prompt }]) : [{ role: 'user', content: prompt }];
+        }, [{ role: 'user', content: prompt }])) : [{ role: 'user', content: prompt }];
         const response = await fetch(`${effectiveApiConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${effectiveApiConfig.apiKey}` },
             body: JSON.stringify({ model: effectiveApiConfig.model, messages, temperature }),
-        });
+            __sullyMeta: {
+                appId: 'checkphone',
+                appName: '查手机',
+                ...(targetChar ? { charId: targetChar.id, charName: targetChar.name } : {}),
+                purpose,
+            },
+        } as RequestInit);
         if (!response.ok) throw new Error('API Error');
         const data = await safeResponseJson(response);
         // 用 extractContent 而非裸读 message.content：兼容 Claude/思考类模型把正文放在
@@ -988,6 +985,7 @@ ${realCharRule}
 
     // 生成：偷看机主在某个 AI 服务里的使用记录
     const handleGenerateAiAgent = async (service: AiServiceKind) => {
+
         if (!targetChar || !effectiveApiConfig.apiKey) { addToast('配置错误', 'error'); return; }
         setIsLoading(true);
         trackEvent('偷看 AI 助手使用记录', { service });
@@ -1049,7 +1047,7 @@ ${AI_VENDOR_LORE}
 
             const fullPrompt = `\n\n### [Recent Chat Context]\n${recentMsgs}\n\n### [Task]\n${task}\n请结合「当前时间 / 距离上次联系」和人设，让内容贴合你近期的真实状态。只输出 JSON，不要解释。`;
 
-            const content = await callLLM(fullPrompt);
+            const content = await callLLM(fullPrompt, 0.85, true, '生成TA的AI会话');
             const now = Date.now();
             const rid = () => Math.random().toString(36).slice(2, 8);
             const newSessions: AiSession[] = [];
@@ -1070,20 +1068,20 @@ ${AI_VENDOR_LORE}
                 }
                 for (const sess of (obj.sessions || [])) {
                     if (!sess?.transcript) continue;
-                    newSessions.push({
+                    newSessions.push(normalizePhoneAiSession({
                         id: `ai-${now}-${rid()}`, service, serviceName: sess.serviceName || sess.cardName || '酒馆',
                         title: sess.title || '一段扮演', transcript: sess.transcript, cardId: nameToId[normName(sess.cardName || '')], updatedAt: now,
-                    });
+                    }));
                 }
             } else {
                 const parsed = extractJson(content);
                 const arr: any[] = Array.isArray(parsed) ? parsed : [];
                 for (const sess of arr) {
                     if (!sess?.transcript) continue;
-                    newSessions.push({
+                    newSessions.push(normalizePhoneAiSession({
                         id: `ai-${now}-${rid()}`, service, serviceName: sess.serviceName || (service === 'claude' ? 'Claude' : 'AI 助手'),
                         title: sess.title || '一段对话', transcript: sess.transcript, updatedAt: now,
-                    });
+                    }));
                 }
             }
 
@@ -1137,7 +1135,7 @@ ${AI_VENDOR_LORE}
                 ...cur.phoneState, records: cur.phoneState?.records || [],
                 aiAgent: {
                     cards: cur.phoneState?.aiAgent?.cards || [],
-                    sessions: (cur.phoneState?.aiAgent?.sessions || []).map(s => s.id === sessionId ? patch(s) : s),
+                    sessions: (cur.phoneState?.aiAgent?.sessions || []).map(s => s.id === sessionId ? patch(normalizePhoneAiSession(s)) : s),
                 },
             },
         }));
@@ -1180,7 +1178,7 @@ ${prevRecap ? `\n【已有前情（仅供衔接，别重复）】\n${prevRecap}\
 ${olderText}
 
 要求：第三人称，含起因→经过→结果，重点写人物关系/情绪的变化与暴露的心事，200~350 字，文笔流畅，不要分点、不要"总结如下"开场白。直接输出正文：`;
-            let summaryText = (await callLLM(prompt, 0.7, false)).trim();
+            let summaryText = (await callLLM(prompt, 0.7, false, 'AI会话摘要')).trim();
             if (!summaryText) summaryText = '（这段剧情继续推进了）';
             const now = Date.now();
             patchAiSession(sessionId, (s) => ({
@@ -1195,6 +1193,7 @@ ${olderText}
 
     // 互动续写：assistant/claude = 你替机主问、AI 答；tavern = 你以卡片身份回、机主本色反应
     const handleAiSend = async () => {
+
         const session = selectedAiSession;
         const text = aiInput.trim();
         if (!session || !text || !targetChar || !effectiveApiConfig.apiKey) return;
@@ -1234,7 +1233,7 @@ ${olderText}
                 prompt = `\n\n你（${charName}）正在用手机和 ${aiDesc} 聊天。下面是对话（"我:"=你本人，"对方:"=那个 AI）。AI 刚回了最新一段，请以你的本色人设续写 "我:" 的下一句——你对它这句话的真实反应 / 追问 / 倾诉，贴合你的处境与心事。可以满意、可以失望、可以怼它答非所问、可以顺着深聊，别一味客气。别太长。只输出正文，不要前缀、不要解释。${recap}\n\n${transcript}`;
             }
 
-            let reply = (await callLLM(prompt)).trim();
+            let reply = (await callLLM(prompt, 0.85, true, 'TA的AI助手回复')).trim();
             reply = reply.replace(/^(我|对方|Me|Them|AI|助手)\s*[:：]\s*/i, '').trim();
             if (!reply) { addToast('对方没说话，再试一次', 'error'); return; }
             const full = `${transcript}\n${replyPrefix}: ${reply}`;
@@ -1253,6 +1252,7 @@ ${olderText}
 
     // 自然推进：不用 user 开口，让 LLM 接着剧情自己往下写一轮（双方都由 AI 演）
     const handleAiAutoContinue = async () => {
+
         const session = selectedAiSession;
         if (!session || !targetChar || !effectiveApiConfig.apiKey || aiSending) return;
         const isTavern = session.service === 'tavern';
@@ -1275,7 +1275,7 @@ ${olderText}
                 prompt = `你在还原「${charName}」和 AI「${session.serviceName}」的对话（"我:"=用户 ${charName}，"对方:"=AI）。${persona}
 **替玩家跑一个完整回合（一来一回）**：承接最后一段——最后通常是"我:"(${charName} 刚发出、还没被回)，那就先"对方:"按那家口吻作答、再"我:"追问 / 倾诉一句（暴露 TA 的处境或心事）。**整段必须以 "我:"(${charName})收尾**（停在等 AI 回的地方）。**每行带 "我:"/"对方:" 前缀**，不要解释。${recap}\n\n${session.transcript}`;
             }
-            let out = (await callLLM(prompt)).trim().replace(/```/g, '').trim();
+            let out = (await callLLM(prompt, 0.85, true, 'TA的AI会话续写')).trim().replace(/```/g, '').trim();
             if (!/^(我|对方|Me|Them)\s*[:：]/m.test(out)) out = `${lastIsMe ? '对方' : '我'}: ${out}`;
             if (!out.trim()) { addToast('没续出内容，再试一次', 'error'); return; }
             const transcript = `${session.transcript}\n${out}`;
@@ -1392,6 +1392,7 @@ ${olderText}
 
     // 用指定的卡开一局：生成一段以这张卡为对手的酒馆剧情（卡片本身不新增、不顶掉）
     const handlePlayCard = async (card: TavernCard) => {
+
         if (!targetChar || !effectiveApiConfig.apiKey) { addToast('配置错误', 'error'); return; }
         setIsLoading(true);
         trackEvent('用角色卡开一局');
@@ -1403,14 +1404,14 @@ ${olderText}
 **transcript 写法**：长剧情小说体，第三人称叙事 + 引号对白，动作/神态/心理用 *星号*；"我:" = 你(玩家 ${charName}) 敲进输入框的 RP，"对方:" = AI 扮的「${card.name}」，交替推进，4-6 轮，首轮"对方:"当开场白、**整段以 "我:"(玩家)收尾**（停在等对方回应处）。**"我:"括号外只写故事里所扮角色的动作/对白，不要写你现实里的身体反应（盯屏幕/扔手机/吃东西等）；（全角括号内）= 越过角色直接跟皮下 AI 本体说话（骂它/OOC 提醒/指导怎么演/指出哪段不对）。**
 返回 JSON：{ "title": "剧情标题(12字内)", "transcript": "我: ...\\n对方: ..." }`;
             const fullPrompt = `\n\n### [Recent Chat Context]\n${recentMsgs}\n\n### [Task]\n${task}\n只输出 JSON，不要解释。`;
-            const content = await callLLM(fullPrompt);
+            const content = await callLLM(fullPrompt, 0.85, true, '酒馆角色卡开场');
             const obj: any = extractJson(content) || {};
             if (!obj.transcript) { addToast('没生成出来，再试一次', 'error'); return; }
             const now = Date.now();
-            const sess: AiSession = {
+            const sess: AiSession = normalizePhoneAiSession({
                 id: `ai-${now}-${Math.random().toString(36).slice(2, 6)}`, service: 'tavern',
                 serviceName: card.name, title: obj.title || `与${card.name}的一局`, transcript: obj.transcript, cardId: card.id, updatedAt: now,
-            };
+            });
             updateCharacter(targetChar.id, (cur) => ({
                 phoneState: {
                     ...cur.phoneState, records: cur.phoneState?.records || [],
@@ -1647,6 +1648,27 @@ ${olderText}
         }
     };
 
+    const confirmRebindContact = (
+        contact: PhoneContact,
+        target: { kind: 'npc' } | { kind: 'real'; charId: string },
+    ) => {
+        if (!targetChar) return;
+        const targetCharName = target.kind === 'real' ? characters.find(c => c.id === target.charId)?.name : undefined;
+        const desc = target.kind === 'npc'
+            ? `将「${contact.name}」转为虚构联系人后，原绑定角色手机里的镜像记录与相关卡片将被清除（当前对话、备注、了解与好感会保留）。`
+            : `将「${contact.name}」绑定到「${targetCharName || ''}」后，原错绑角色的镜像记录与卡片将被清除，新绑定角色手机中已有的对应记录也可能被覆盖。`;
+        askConfirm({
+            title: '确认更改绑定关系？',
+            desc,
+            confirmLabel: '确认更改',
+            danger: true,
+            onConfirm: () => {
+                setShowRebindModal(false);
+                void handleRebindContact(contact, target);
+            },
+        });
+    };
+
     const handleCreateContact = () => {
         if (!targetChar) return;
         let name = ncName.trim();
@@ -1668,11 +1690,11 @@ ${olderText}
     // 给某个机主侧落一段真实对话：更新好感/状态 + 写 chat 记录 + （机主开了同步才）镜像进私聊 + 自动加删友播报
     const commitConversationSide = async (
         owner: CharacterProfile, partnerName: string, partnerCharId: string,
-        detail: string, delta: number, partnerNote?: string, learnedNew?: string, seedIdentity?: string,
+        detail: string, delta: number, partnerNote?: string, learnedNew?: string, previousIdentity?: string, newIdentity?: string,
     ) => {
         const timestamp = Date.now();
         const result = {
-            partnerName, partnerCharId, detail, delta, partnerNote, learnedNew, seedIdentity,
+            partnerName, partnerCharId, detail, delta, partnerNote, learnedNew, previousIdentity, newIdentity,
             timestamp, recordId: `rec-${timestamp}-${Math.random()}`,
         };
         const contact = owner.phoneState?.contacts?.find(c => c.linkedCharId === partnerCharId || normName(c.name) === normName(partnerName));
@@ -1713,8 +1735,8 @@ ${olderText}
             const aChunk = serializeTurns(aLines.slice(mark, mark + ARCHIVE_EVERY));
             const bChunk = flipTranscript(aChunk);
             const [aSum, bSum] = await Promise.all([
-                summarizeConversation({ api: effectiveApiConfig as any, speakerName: targetChar.name, otherName: b.name, transcript: aChunk }),
-                summarizeConversation({ api: effectiveApiConfig as any, speakerName: b.name, otherName: targetChar.name, transcript: bChunk }),
+                summarizeConversation({ api: effectiveApiConfig as any, speakerId: targetChar.id, speakerName: targetChar.name, otherName: b.name, transcript: aChunk }),
+                summarizeConversation({ api: effectiveApiConfig as any, speakerId: b.id, speakerName: b.name, otherName: targetChar.name, transcript: bChunk }),
             ]);
             const ts = Date.now();
             const mk = () => `tp-${ts}-${Math.random().toString(36).slice(2, 7)}`;
@@ -1760,6 +1782,7 @@ ${olderText}
                 affinityA: contact.affinity, affinityB: bToA?.affinity ?? 0,
                 existingDetail: recentDetail,
                 // bNote = A 对 B 的备注（喂给 A）；aNote = B 对 A 的备注（喂给 B）。别接反。
+                aContact: contact, bContact: bToA,
                 aNote: bToA?.note, bNote: contact.note,
                 bLearned: contact.learned, aLearned: bToA?.learned,
                 aSummary: topicText(contact.topicBox), bSummary: topicText(bToA?.topicBox),
@@ -1769,9 +1792,9 @@ ${olderText}
             const aFull = serializeTurns([...archivedALines, ...parseTranscript(result.aDetail)]);
             const bFull = flipTranscript(aFull);
             // A 学到的写进 A 对 B 的了解；B 学到的写进 B 对 A 的了解。
-            // 若对方通讯录里还没有自己，commitConversationSide 会先建好联系人（带名字+起始备注名）再挂消息。
-            await commitConversationSide(targetChar, contact.name, b.id, aFull, result.aDelta, contact.note, result.aLearnedNew, contact.identity);
-            await commitConversationSide(b, targetChar.name, targetChar.id, bFull, result.bDelta, bToA?.note, result.bLearnedNew, contact.identity);
+            // 两位机主各自决定对方的备注名。
+            await commitConversationSide(targetChar, contact.name, b.id, aFull, result.aDelta, contact.note, result.aLearnedNew, contact.identity, result.aNewIdentity);
+            await commitConversationSide(b, targetChar.name, targetChar.id, bFull, result.bDelta, bToA?.note, result.bLearnedNew, bToA?.identity, result.bNewIdentity);
             // 聊满 100 条 → 各自第一人称总结归档进话题盒
             await maybeArchiveConversation(contact, b, aFull);
             addToast(`${targetChar.name} 和 ${b.name} 聊了一会儿`, 'success');
@@ -1950,7 +1973,19 @@ ${olderText}
             const generated = await generatePersonaScript({
                 char: targetChar, userProfile, apiConfig: effectiveApiConfig as any, mode: m, theme: t, userPresence: presence, tone,
             });
-            personaSimStore.set({ status: 'ready', mode: m, theme: t, script: generated, charId: cid, charName: cname });
+            if (!generated) {
+                // 交给云端了（或这个角色已有一份在云端跑）：进度改由代跑登记表驱动，让出本机这一格。
+                if (personaSimStore.get().charId === cid) personaSimStore.reset();
+                return;
+            }
+            const log = createPersonaSimLog(generated, m, t);
+            updateCharacter(cid, cur => ({
+                phoneState: {
+                    ...cur.phoneState, records: cur.phoneState?.records || [],
+                    simLogs: [log, ...(cur.phoneState?.simLogs || [])],
+                },
+            }));
+            personaSimStore.set({ status: 'ready', mode: m, theme: t, script: generated, logId: log.id, charId: cid, charName: cname });
             addToast('演出已就绪', 'success');
         } catch (e) {
             console.error(e);
@@ -1982,8 +2017,8 @@ ${olderText}
 
     // 全局指示条点击后请求深链：直接进入对应角色的演出
     useEffect(() => {
-        if (sim.deepLink && sim.charId) {
-            const c = characters.find(x => x.id === sim.charId);
+        if (simDeepLink) {
+            const c = characters.find(x => x.id === simDeepLink);
             if (c) {
                 setTargetChar(c);
                 setView('phone');
@@ -1991,7 +2026,7 @@ ${olderText}
             }
             personaSimStore.clearDeepLink();
         }
-    }, [sim.deepLink, sim.charId, characters]);
+    }, [simDeepLink, characters]);
 
     // ============================================================
     //  DERIVED STATS  (drive the "living" home screen)
@@ -2019,75 +2054,51 @@ ${olderText}
     };
 
     const syncEvidenceRecordToChat = async (record: PhoneEvidence) => {
-        if (!targetChar) return;
+        if (!targetChar || evidenceSyncLock.current) return;
+        evidenceSyncLock.current = true;
+        setEvidenceSyncBusy(true);
         try {
-            if (record.systemMessageId) {
-                const existing = await DB.getMessageById(record.systemMessageId);
-                if (existing) {
-                    addToast('这条记录已经同步到私聊', 'info');
-                    setEvidenceMenu(null);
-                    return;
-                }
-            }
             const app = record.type === 'chat' ? '聊天软件' : appLabel(record.type);
-            const card = buildPhoneEvidenceChatCard(record, app);
-            const messageId = await DB.saveMessage({
-                charId: targetChar.id,
-                role: 'assistant',
-                type: 'phone_card',
-                content: card.content,
-                metadata: card.metadata,
-            } as any);
-            updateCharacter(targetChar.id, (current) => ({
-                phoneState: {
-                    ...current.phoneState,
-                    records: (current.phoneState?.records || []).map(item => item.id === record.id
-                        ? { ...item, systemMessageId: messageId }
-                        : item),
-                },
-            }));
-            if (selectedEvidenceRecord?.id === record.id) {
-                setSelectedEvidenceRecord({ ...selectedEvidenceRecord, systemMessageId: messageId });
-            }
-            if (selectedChatRecord?.id === record.id) {
-                setSelectedChatRecord({ ...selectedChatRecord, systemMessageId: messageId });
-            }
-            setEvidenceMenu(null);
-            addToast('已把这条查手机记录同步到私聊', 'success');
-            trackEvent('事后同步查手机记录到私聊', { kind: record.type });
+            const { inserted } = await DB.syncPhoneEvidenceToChat(targetChar.id, record.id, app);
+            setEvidenceMenu(current => current?.record === record ? null : current);
+            addToast(inserted ? '已把这条查手机记录同步到私聊' : '私聊中已有这条记录，无需重复同步', inserted ? 'success' : 'info');
+            if (inserted) trackEvent('事后同步查手机记录到私聊', { kind: record.type });
         } catch (error: any) {
             addToast(error?.message || '同步失败，请重试', 'error');
+        } finally {
+            evidenceSyncLock.current = false;
+            setEvidenceSyncBusy(false);
         }
     };
 
-    const fmtClock = (t: number) => new Date(t).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
+    const fmtClock = (t: number) => new Date(t).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
 
     const lastSeenText = (() => {
-        if (!lastTs) return 'Awaiting first sync';
+        if (!lastTs) return '等待首次同步';
         const d = Date.now() - lastTs;
         const days = Math.floor(d / 86400000);
         const hrs = Math.floor(d / 3600000);
         const mins = Math.floor(d / 60000);
-        if (days > 0) return `Last seen ${days}d ago`;
-        if (hrs > 0) return `Last seen ${hrs}h ago`;
-        if (mins > 0) return `Last seen ${mins}m ago`;
-        return 'Online now';
+        if (days > 0) return `${days} 天前在线`;
+        if (hrs > 0) return `${hrs} 小时前在线`;
+        if (mins > 0) return `${mins} 分钟前在线`;
+        return '刚刚在线';
     })();
 
     const foodSub = deliveryRecords.length
         ? (() => {
             const t = Math.max(...deliveryRecords.map(r => r.timestamp));
             const days = Math.floor((Date.now() - t) / 86400000);
-            return days <= 0 ? 'ordered today' : `last order ${days}d ago`;
+            return days <= 0 ? '今天下过单' : `${days} 天前下过单`;
         })()
-        : 'no orders yet';
+        : '还没有外卖订单';
 
-    const momentsSub = socialRecords.length ? `${socialRecords.length} new posts` : 'nothing shared';
-    const taobaoSub = orderRecords.length ? `${orderRecords.length} items in cart` : 'cart is empty';
+    const momentsSub = socialRecords.length ? `${socialRecords.length} 条动态` : '还没有动态';
+    const taobaoSub = orderRecords.length ? `${orderRecords.length} 笔订单` : '还没有订单';
     // 「联系人」主卡副标题：TA 通讯录里的人数（不含用户自己）
     const contactCount = contacts.filter(c => !isUserName(c.name)).length;
-    const contactsSub = contactCount ? `${contactCount} 位联系人` : 'tap to scan';
-    const aiSub = aiSessions.length ? `${aiSessions.length} 段对话 · TA 的小手机` : 'tap to peek';
+    const contactsSub = contactCount ? `${contactCount} 位联系人` : '轻触扫描通讯录';
+    const aiSub = aiSessions.length ? `${aiSessions.length} 段对话 · TA 的小手机` : '轻触偷看';
 
     // pseudo screen-time + weather (decorative, deterministic per char)
     const seed = charName.split('').reduce((a, c) => a + c.charCodeAt(0), 0);
@@ -2105,8 +2116,8 @@ ${olderText}
     })();
 
     const now = new Date();
-    const clockNow = now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
-    const dateNow = now.toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' });
+    const clockNow = now.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+    const dateNow = now.toLocaleDateString('zh-CN', { weekday: 'long', month: 'long', day: 'numeric' });
     const fallbackQuote = targetChar?.socialProfile?.bio || '“有些话，隔着屏幕，反而更接近真实。”';
     const innerQuote = lastInner.trim();
 
@@ -2122,7 +2133,7 @@ ${olderText}
         const list = records.filter(r => r.type === 'chat').sort((a, b) => b.timestamp - a.timestamp);
         return (
             <SubAppShell>
-                <TermHeader title="Messages" sub="已归档 · 只读" accent={accent} onBack={() => setActiveAppId('home')}
+                <TermHeader title="消息" sub="已归档 · 只读" accent={accent} onBack={() => setActiveAppId('home')}
                     right={list.length > 0 ? (
                         <button onClick={() => askConfirm({
                             title: '清空全部聊天记录？', desc: `将删除这台手机里归档的全部 ${list.length} 段聊天记录，且无法恢复。`,
@@ -2270,7 +2281,7 @@ ${olderText}
 
         return (
             <SubAppShell>
-                <TermHeader title={title} sub="record detail" accent={accent}
+                <TermHeader title={title} sub="记录详情" accent={accent}
                     onBack={() => { setSelectedEvidenceRecord(null); setActiveAppId(evidenceBackAppId); }}
                     right={<span style={{ color: accent }}>{detailIcon}</span>} />
                 <div className="flex-1 overflow-y-auto no-scrollbar overscroll-contain px-5 pt-3 pb-10">
@@ -2344,10 +2355,11 @@ ${olderText}
                         <div className="flex justify-between gap-4"><dt className="text-white/30">记录编号</dt><dd className="text-white/40 text-right font-mono">#{r.id.slice(-8).toUpperCase()}</dd></div>
                     </dl>
 
-                    <button onClick={() => void syncEvidenceRecordToChat(r)} disabled={!!r.systemMessageId}
+                    <button onClick={() => void syncEvidenceRecordToChat(r)} disabled={evidenceSyncBusy}
                         className="w-full mt-2 py-3 rounded-2xl text-[12px] font-semibold text-sky-100 bg-sky-400/10 border border-sky-300/20 active:scale-[0.99] transition flex items-center justify-center gap-2 disabled:text-white/30 disabled:bg-white/[0.03] disabled:border-white/[0.06]">
-                        <PaperPlaneTilt size={15} weight="bold" /> {r.systemMessageId ? '已同步到私聊' : '同步这条到私聊'}
+                        <PaperPlaneTilt size={15} weight="bold" /> {evidenceSyncBusy ? '同步中…' : r.systemMessageId ? '检查并补同步到私聊' : '同步这条到私聊'}
                     </button>
+                    <p className="mt-2 text-center text-[10px] text-white/40">私聊卡片已删除时可补发，仍在时不会重复发送。</p>
                     <button onClick={() => askConfirm({
                         title: '删除这条记录？', desc: '删除「' + r.title + '」后无法恢复。', confirmLabel: '删除', danger: true,
                         onConfirm: () => handleDeleteRecord(r),
@@ -2364,7 +2376,7 @@ ${olderText}
         const list = records.filter(r => r.type === 'call').sort((a, b) => b.timestamp - a.timestamp);
         return (
             <SubAppShell>
-                <TermHeader title="Recents" sub="call log" accent={accent} onBack={() => setActiveAppId('home')} />
+                <TermHeader title="通话" sub="最近通话" accent={accent} onBack={() => setActiveAppId('home')} />
                 <div className="flex-1 overflow-y-auto px-4 pt-2 no-scrollbar pb-28 overscroll-contain space-y-2">
                     {list.length === 0 && <EmptyState text="暂无通话记录" />}
                     {list.map(r => {
@@ -2387,7 +2399,7 @@ ${olderText}
                                     {r.detail && <div className="text-[10.5px] text-white/30 mt-1 italic truncate">“{r.detail}”</div>}
                                 </div>
                                 <span className="text-[10px] text-white/30 tabular-nums shrink-0">{fmtClock(r.timestamp)}</span>
-                                <DelBtn onDelete={() => handleDeleteRecord(r)} />
+                                <DelBtn onDelete={() => confirmDeleteRecord(r)} />
                             </div>
                         );
                     })}
@@ -2402,7 +2414,7 @@ ${olderText}
         const list = records.filter(r => r.type === 'order').sort((a, b) => b.timestamp - a.timestamp);
         return (
             <SubAppShell>
-                <TermHeader title="淘宝" sub="my orders" accent={accent} onBack={() => setActiveAppId('home')}
+                <TermHeader title="淘宝" sub="我的订单" accent={accent} onBack={() => setActiveAppId('home')}
                     right={<ShoppingBag size={20} weight="fill" style={{ color: accent }} />} />
                 {/* banner */}
                 <div className="px-4 pb-2 shrink-0">
@@ -2432,7 +2444,7 @@ ${olderText}
                                     <span className="text-[9px] px-2 py-0.5 rounded-full bg-white/[0.06] text-white/50 tracking-wider flex items-center gap-0.5">已下单 <CaretRight size={10} /></span>
                                 </div>
                             </div>
-                            <DelBtn onDelete={() => handleDeleteRecord(r)} />
+                            <DelBtn onDelete={() => confirmDeleteRecord(r)} />
                         </div>
                     ))}
                 </div>
@@ -2446,7 +2458,7 @@ ${olderText}
         const list = records.filter(r => r.type === 'delivery').sort((a, b) => b.timestamp - a.timestamp);
         return (
             <SubAppShell>
-                <TermHeader title="外卖" sub="recent orders" accent={accent} onBack={() => setActiveAppId('home')}
+                <TermHeader title="外卖" sub="最近订单" accent={accent} onBack={() => setActiveAppId('home')}
                     right={<Hamburger size={20} weight="fill" style={{ color: accent }} />} />
                 <div className="flex-1 overflow-y-auto px-4 pt-2 no-scrollbar pb-28 overscroll-contain space-y-3">
                     {list.length === 0 && <EmptyState text="还没有外卖记录" />}
@@ -2467,7 +2479,7 @@ ${olderText}
                             <div className="text-[11.5px] text-white/50 mt-2.5 leading-relaxed pl-1 border-l-2" style={{ borderColor: `${accent}55` }}>
                                 <span className="pl-2">{r.detail}</span>
                             </div>
-                            <DelBtn onDelete={() => handleDeleteRecord(r)} />
+                            <DelBtn onDelete={() => confirmDeleteRecord(r)} />
                         </div>
                     ))}
                 </div>
@@ -2481,7 +2493,7 @@ ${olderText}
         const list = records.filter(r => r.type === 'social').sort((a, b) => b.timestamp - a.timestamp);
         return (
             <SubAppShell>
-                <TermHeader title="Moments" sub="朋友圈" accent={accent} onBack={() => setActiveAppId('home')}
+                <TermHeader title="朋友圈" sub="动态" accent={accent} onBack={() => setActiveAppId('home')}
                     right={<ImagesSquare size={20} weight="fill" style={{ color: accent }} />} />
                 <div className="flex-1 overflow-y-auto px-4 pt-2 no-scrollbar pb-28 overscroll-contain space-y-3">
                     {list.length === 0 && <EmptyState text="还没有动态" />}
@@ -2503,7 +2515,7 @@ ${olderText}
                                 <span className="flex items-center gap-1.5 text-[11px]"><ChatCircle size={14} /> {1 + (r.id.length % 9)}</span>
                                 <span className="ml-auto flex items-center gap-0.5 text-[10px]" style={{ color: accent }}>查看详情 <CaretRight size={10} /></span>
                             </div>
-                            <DelBtn onDelete={() => handleDeleteRecord(r)} />
+                            <DelBtn onDelete={() => confirmDeleteRecord(r)} />
                         </div>
                     ))}
                 </div>
@@ -2527,7 +2539,7 @@ ${olderText}
         const list = contacts.filter(c => !isUserName(c.name)).sort((a, b) => (b.lastInteraction || b.createdAt) - (a.lastInteraction || a.createdAt));
         return (
             <SubAppShell>
-                <TermHeader title={contactSelectMode ? `已选 ${selectedContactIds.length}` : '联系人'} sub={contactSelectMode ? '长按进入了多选' : `${list.length} contacts`} accent={accent}
+                <TermHeader title={contactSelectMode ? `已选 ${selectedContactIds.length}` : '联系人'} sub={contactSelectMode ? '长按进入了多选' : `${list.length} 位联系人`} accent={accent}
                     onBack={() => { if (contactSelectMode) exitContactSelect(); else setActiveAppId('home'); }}
                     right={contactSelectMode
                         ? <button onClick={exitContactSelect} className="text-[12px] font-semibold text-white/80 active:scale-90 transition">取消</button>
@@ -2733,7 +2745,6 @@ ${olderText}
                 userBg: `linear-gradient(135deg,${tStyle.accent},${tStyle.accent}bb)`, userText: '#fff',
                 aiBg: tStyle.dark ? 'rgba(255,255,255,0.07)' : 'rgba(0,0,0,0.04)', aiText: tStyle.text }
             : getVendorTheme(s.serviceName, s.service);
-        const clock = new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
         const hairline = t.dark ? 'rgba(255,255,255,0.10)' : 'rgba(0,0,0,0.08)';
         const inputBg = t.dark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.04)';
         const aiAvatarBg = t.key === 'gpt' ? '#000' : t.key === 'claude' ? '#f0e9da' : t.dark ? 'rgba(255,255,255,0.08)' : '#fff';
@@ -2755,16 +2766,8 @@ ${olderText}
         return (
             <div className="absolute inset-0 w-full h-full flex flex-col z-[60] overflow-hidden"
                 style={{ background: t.bg, color: t.text, fontFamily: t.font }}>
-                {/* 状态栏（按明暗着色） */}
-                <div className="shrink-0" style={{ paddingTop: 'var(--safe-top)' }}>
-                    <div className="h-9 flex justify-between px-6 items-center pt-2" style={{ color: t.text, opacity: 0.65 }}>
-                        <span className="text-[12px] font-semibold tabular-nums">{clock}</span>
-                        <div className="flex gap-1.5 items-center">
-                            <svg viewBox="0 0 24 24" fill="currentColor" className="w-3 h-3"><path d="M2 22h3V10H2v12zm6 0h3V6H8v16zm6 0h3V2h-3v20zm6 0h3v-8h-3v8z" /></svg>
-                            <div className="w-5 h-2.5 border border-current rounded-[3px] relative px-px flex items-center"><div className="h-1.5 bg-current w-3/4 rounded-[1px]" /></div>
-                        </div>
-                    </div>
-                </div>
+                {/* 顶部留白：让开安全区和 SullyOS 状态栏，不自己画时间电量 */}
+                <div className="shrink-0" data-statusbar-tone={t.dark ? 'light' : undefined} style={{ height: 'calc(var(--chrome-top) + 0.5rem)' }} />
                 {/* 顶栏：返回 + logo + 服务名 + 删除 */}
                 <div className="shrink-0 h-14 flex items-center justify-between px-3" style={{ borderBottom: `1px solid ${hairline}` }}>
                     <button onClick={() => setActiveAppId('aiagent')} className="w-9 h-9 -ml-1 rounded-full flex items-center justify-center active:scale-90 transition" style={{ color: t.text }}>
@@ -3112,7 +3115,7 @@ ${olderText}
                                             <input value={identityDraft} onChange={e => setIdentityDraft(e.target.value)} placeholder="例如：学长、前任、彼方网友"
                                                 className="w-full bg-white/[0.05] border border-white/[0.08] rounded-xl p-2.5 text-[12px] text-white/90" />
                                             <button onClick={() => handleSaveIdentity(c)} className="w-full py-2 rounded-xl text-[12px] font-semibold text-white" style={{ background: accent }}>保存</button>
-                                            <p className="text-[9.5px] text-white/30">留空保存会恢复显示真名；人工保存后不会被再次扫描覆盖</p>
+                                            <p className="text-[9.5px] text-white/30">留空保存会恢复显示真名；人工保存后，扫描和角色互聊都会沿用这个称呼</p>
                                         </div>
                                     ) : (
                                         <p className="text-[12.5px] text-white/70 leading-relaxed">{c.identity || `（显示真名：${linkedCharOf(c)?.name || c.name}）`}</p>
@@ -3162,7 +3165,13 @@ ${olderText}
                                 <div className="flex items-center justify-between mb-1.5">
                                     <span className="text-[10px] tracking-[0.2em] uppercase text-white/40">了解 · {targetChar.name} 眼中的 TA</span>
                                     {c.learned && c.learned.trim() && (
-                                        <button onClick={() => mutateContacts(cs => cs.map(x => x.id === c.id ? { ...x, learned: '' } : x))}
+                                        <button onClick={() => askConfirm({
+                                            title: '清空对 TA 的了解？',
+                                            desc: '已记录的关系印象内容将被清空。',
+                                            confirmLabel: '清空',
+                                            danger: true,
+                                            onConfirm: () => mutateContacts(cs => cs.map(x => x.id === c.id ? { ...x, learned: '' } : x)),
+                                        })}
                                             className="text-white/40 active:scale-90 transition" aria-label="清空了解"><Trash size={13} weight="bold" /></button>
                                     )}
                                 </div>
@@ -3246,7 +3255,7 @@ ${olderText}
                                 <span className="text-[9px] px-2 py-0.5 rounded-full bg-white/[0.06] text-white/50 tracking-wider">已下单</span>
                             </div>
                         </div>
-                        <DelBtn onDelete={() => handleDeleteRecord(r)} />
+                        <DelBtn onDelete={() => confirmDeleteRecord(r)} />
                     </div>
                 );
             case 'feed':
@@ -3265,7 +3274,7 @@ ${olderText}
                             <span className="flex items-center gap-1.5 text-[11px]"><Heart size={14} weight="fill" style={{ color: accent }} /> {3 + (r.id.length % 30)}</span>
                             <span className="flex items-center gap-1.5 text-[11px]"><ChatCircle size={14} /> {1 + (r.id.length % 9)}</span>
                         </div>
-                        <DelBtn onDelete={() => handleDeleteRecord(r)} />
+                        <DelBtn onDelete={() => confirmDeleteRecord(r)} />
                     </div>
                 );
             case 'forum':
@@ -3282,7 +3291,7 @@ ${olderText}
                             <span>· {1 + (r.id.length % 200)} 回复</span>
                             <span>· {fmtClock(r.timestamp)}</span>
                         </div>
-                        <DelBtn onDelete={() => handleDeleteRecord(r)} />
+                        <DelBtn onDelete={() => confirmDeleteRecord(r)} />
                     </div>
                 );
             case 'novel':
@@ -3296,7 +3305,7 @@ ${olderText}
                             <span>{r.value || '连载中'}</span>
                             <span className="tabular-nums">{fmtClock(r.timestamp)}</span>
                         </div>
-                        <DelBtn onDelete={() => handleDeleteRecord(r)} />
+                        <DelBtn onDelete={() => confirmDeleteRecord(r)} />
                     </div>
                 );
             default:
@@ -3309,7 +3318,7 @@ ${olderText}
                         </div>
                         <div className="text-[12px] text-white/55 leading-relaxed whitespace-pre-wrap">{r.detail}</div>
                         <div className="text-[9.5px] text-white/25 mt-2 text-right tabular-nums">{fmtClock(r.timestamp)}</div>
-                        <DelBtn onDelete={() => handleDeleteRecord(r)} />
+                        <DelBtn onDelete={() => confirmDeleteRecord(r)} />
                     </div>
                 );
         }
@@ -3322,8 +3331,8 @@ ${olderText}
         const list = records.filter(r => r.type === app.id).sort((a, b) => b.timestamp - a.timestamp);
         return (
             <SubAppShell>
-                <TermHeader title={app.name} sub={layoutMeta?.name || 'custom app'} accent={accent} onBack={() => setActiveAppId('home')}
-                    right={<span className="text-lg">{app.icon}</span>} />
+                <TermHeader title={app.name} sub={layoutMeta?.name || '自定义 App'} accent={accent} onBack={() => setActiveAppId('home')}
+                    right={<button onClick={() => openCustomAppEditor(app)} className="px-3 py-2 text-xs" aria-label={`编辑${app.name}`}>编辑</button>} />
                 <div className="flex-1 overflow-y-auto px-4 pt-2 no-scrollbar pb-28 overscroll-contain space-y-3">
                     {list.length === 0 && <EmptyState text="暂无数据" />}
                     {list.map((r, idx) => renderCustomItem(r, idx, list.length, accent, layout, app))}
@@ -3389,11 +3398,11 @@ ${olderText}
             <div className="grid grid-cols-2 gap-3.5 mb-3.5">
                 <HomeCard icon={<UsersThree size={24} weight="light" />} label="联系人" sub={contactsSub} accent="#f472b6"
                     onClick={() => { setActiveAppId('contacts'); trackEvent('打开查手机子应用', { subApp: 'contacts' }); }} />
-                <HomeCard icon={<ImagesSquare size={24} weight="light" />} label="Moments" sub={momentsSub} accent="#c084fc"
+                <HomeCard icon={<ImagesSquare size={24} weight="light" />} label="朋友圈" sub={momentsSub} accent="#c084fc"
                     onClick={() => { setActiveAppId('social'); trackEvent('打开查手机子应用', { subApp: 'social' }); }} />
-                <HomeCard icon={<Hamburger size={24} weight="light" />} label="Food" sub={foodSub} accent="#fbbf24"
+                <HomeCard icon={<Hamburger size={24} weight="light" />} label="外卖" sub={foodSub} accent="#fbbf24"
                     onClick={() => { setActiveAppId('waimai'); trackEvent('打开查手机子应用', { subApp: 'waimai' }); }} />
-                <HomeCard icon={<ShoppingBag size={24} weight="light" />} label="Taobao" sub={taobaoSub} accent="#ff7a45"
+                <HomeCard icon={<ShoppingBag size={24} weight="light" />} label="淘宝" sub={taobaoSub} accent="#ff7a45"
                     onClick={() => { setActiveAppId('taobao'); trackEvent('打开查手机子应用', { subApp: 'taobao' }); }} />
             </div>
 
@@ -3416,16 +3425,16 @@ ${olderText}
 
             {/* Add app + my apps row */}
             <div className="grid grid-cols-2 gap-3.5 mb-7">
-                <button onClick={() => setShowCreateModal(true)}
+                <button onClick={() => openCustomAppEditor()}
                     className={`${customApps.length ? '' : 'col-span-2'} rounded-[20px] p-4 border border-dashed border-white/15 bg-white/[0.02] flex flex-col items-center justify-center gap-2 active:scale-[0.98] transition min-h-[90px]`}>
                     <Plus size={22} weight="light" className="text-white/60" />
-                    <span className="text-[11px] tracking-[0.25em] uppercase text-white/50">Add App</span>
+                    <span className="text-[11px] tracking-[0.25em] uppercase text-white/50">添加 App</span>
                 </button>
                 {customApps.length > 0 && (
                     <button onClick={() => setPage(1)}
                         className="rounded-[20px] p-4 border border-white/[0.07] bg-white/[0.03] flex flex-col items-center justify-center gap-2 active:scale-[0.98] transition min-h-[90px]">
                         <DotsThree size={26} weight="bold" className="text-white/60" />
-                        <span className="text-[11px] tracking-[0.25em] uppercase text-white/50">My Apps · {customApps.length}</span>
+                        <span className="text-[11px] tracking-[0.25em] uppercase text-white/50">我的 App · {customApps.length}</span>
                     </button>
                 )}
             </div>
@@ -3433,8 +3442,8 @@ ${olderText}
             {/* Today's activity */}
             <div className="rounded-[22px] p-4 border border-white/[0.07] bg-white/[0.025] backdrop-blur-xl mb-6">
                 <div className="flex items-center justify-between mb-3.5">
-                    <span className="text-[10px] tracking-[0.25em] uppercase text-white/45">Today's Activity</span>
-                    <span className="text-[10px] text-white/35 flex items-center gap-0.5">More <CaretRight size={10} weight="bold" /></span>
+                    <span className="text-[10px] tracking-[0.25em] uppercase text-white/45">今日活动</span>
+                    <span className="text-[10px] text-white/35 flex items-center gap-0.5">更多 <CaretRight size={10} weight="bold" /></span>
                 </div>
                 <div className="flex gap-4">
                     <div className="flex-1 min-w-0 space-y-2.5">
@@ -3460,7 +3469,7 @@ ${olderText}
                             </defs>
                         </svg>
                         <div className="absolute inset-0 flex flex-col items-center justify-center">
-                            <span className="text-[8px] tracking-[0.15em] uppercase text-white/40">Screen</span>
+                            <span className="text-[8px] tracking-[0.15em] uppercase text-white/40">屏幕时间</span>
                             <span className="text-[14px] font-light text-white tabular-nums">{stH}h {stM}m</span>
                         </div>
                     </div>
@@ -3481,7 +3490,7 @@ ${olderText}
                 <button onClick={() => setPage(0)} className="flex items-center gap-1 text-white/50 text-[12px]">
                     <CaretLeft size={14} weight="bold" /> Home
                 </button>
-                <span className="text-[11px] tracking-[0.3em] uppercase text-white/45">Installed Apps</span>
+                <span className="text-[11px] tracking-[0.3em] uppercase text-white/45">已安装的 App</span>
                 <div className="w-12" />
             </div>
             <div className="grid grid-cols-2 gap-3.5">
@@ -3509,17 +3518,16 @@ ${olderText}
                         </div>
                     );
                 })}
-                <button onClick={() => setShowCreateModal(true)}
+                <button onClick={() => openCustomAppEditor()}
                     className="rounded-[24px] p-4 border border-dashed border-white/15 bg-white/[0.02] flex flex-col items-center justify-center gap-2 active:scale-[0.98] transition min-h-[130px]">
                     <Plus size={24} weight="light" className="text-white/60" />
-                    <span className="text-[11px] tracking-[0.2em] uppercase text-white/50">Add App</span>
+                    <span className="text-[11px] tracking-[0.2em] uppercase text-white/50">添加 App</span>
                 </button>
             </div>
         </div>
     );
 
     const renderDesktop = () => {
-        const hasBg = !!dateBackgroundUrl;
         const totalPages = customApps.length > 0 ? 2 : 1;
 
         const onTouchStart = (e: React.TouchEvent) => {
@@ -3543,10 +3551,6 @@ ${olderText}
                 {/* Cinematic background */}
                 <div className="absolute inset-0 pointer-events-none"
                     style={{ background: 'radial-gradient(120% 80% at 50% 0%, #1a1d2b 0%, #0a0c12 55%, #060709 100%)' }} />
-                {hasBg && (
-                    <div className="absolute inset-0 opacity-25 pointer-events-none"
-                        style={{ backgroundImage: `url("${dateBackgroundUrl}")`, backgroundSize: 'cover', backgroundPosition: 'center' }} />
-                )}
                 <div className="absolute inset-0 pointer-events-none"
                     style={{ background: 'linear-gradient(to bottom, rgba(7,8,9,0.35) 0%, rgba(7,8,9,0.1) 30%, rgba(7,8,9,0.85) 100%)' }} />
                 <div className="absolute top-0 left-0 w-full h-px bg-gradient-to-r from-transparent via-white/15 to-transparent pointer-events-none z-20" />
@@ -3590,10 +3594,11 @@ ${olderText}
                         <button onClick={() => setActiveAppId('social')} className="flex items-center justify-center text-white/70 p-2.5 hover:text-white rounded-2xl transition active:scale-90">
                             <Compass size={22} weight="light" />
                         </button>
-                        <button onClick={toggleSendToChat} aria-label="同步到私聊"
+                        {/* 这颗是「同步到私聊」开关：图标和底栏其他几颗一样用白色线框，开关状态只看右下角的小圆点 */}
+                        <button onClick={toggleSendToChat} aria-label="同步到私聊" aria-pressed={sendToChat}
                             className="relative flex items-center justify-center p-2.5 hover:text-white rounded-2xl transition active:scale-90"
-                            style={{ color: sendToChat ? '#7dd3fc' : 'rgba(255,255,255,0.4)' }}>
-                            <GearSix size={22} weight={sendToChat ? 'fill' : 'light'} />
+                            style={{ color: sendToChat ? 'rgba(255,255,255,0.85)' : 'rgba(255,255,255,0.4)' }}>
+                            <ChatCircleDots size={22} weight="light" />
                             <span className="absolute bottom-1 right-1.5 w-1.5 h-1.5 rounded-full"
                                 style={{ background: sendToChat ? '#7dd3fc' : 'rgba(255,255,255,0.25)', boxShadow: sendToChat ? '0 0 6px #7dd3fc' : 'none' }} />
                         </button>
@@ -3615,8 +3620,8 @@ ${olderText}
                     <button onClick={closeApp} className="w-9 h-9 -ml-1 rounded-full flex items-center justify-center text-white/80 bg-white/[0.05] border border-white/[0.08] active:scale-90 transition">
                         <CaretLeft size={18} weight="bold" />
                     </button>
-                    <span className="font-semibold tracking-[0.25em] uppercase text-[13px] text-white/80">Target Device</span>
-                    <button onClick={() => { setPhoneApiTestResult(null); setShowApiSettings(true); }} aria-label="查手机 API 设置"
+                    <span className="font-semibold tracking-[0.25em] uppercase text-[13px] text-white/80">选择机主</span>
+                    <button onClick={() => setShowApiSettings(true)} aria-label="查手机 API 设置"
                         className="relative w-9 h-9 rounded-full flex items-center justify-center text-white/75 bg-white/[0.05] border border-white/[0.08] active:scale-90 transition">
                         <GearSix size={17} weight={phoneApiFollowsDefault ? 'regular' : 'fill'} />
                         {!phoneApiFollowsDefault && <span className="absolute right-1.5 bottom-1.5 h-1.5 w-1.5 rounded-full bg-violet-400 shadow-[0_0_6px_#a78bfa]" />}
@@ -3670,57 +3675,18 @@ ${olderText}
                     );
                 })()}
                 <Modal isOpen={showApiSettings} title="查手机 · API 设置" onClose={() => setShowApiSettings(false)}>
-                    <div className="space-y-3">
-                        <p className="text-[11px] leading-relaxed text-slate-500">
-                            查手机里的内容生成、人际关系对话、智能体和人格模拟都会走这里。单独选择后不影响聊天；不设置则跟随聊天默认。
-                        </p>
-                        <div className="rounded-2xl bg-slate-50 border border-slate-200 p-3.5">
-                            <div className="text-[10px] tracking-[0.18em] text-slate-400 mb-1">当前生效</div>
-                            <div className="text-[13px] font-bold text-slate-800 break-all">{effectiveApiConfig?.model || '未配置'}</div>
-                            <div className="text-[10.5px] text-slate-400 mt-0.5 break-all">
-                                {apiHost(effectiveApiConfig?.baseUrl)} · {phoneApiFollowsDefault ? '跟随聊天默认' : '查手机独立'}
-                            </div>
-                            <button onClick={testPhoneApi} disabled={testingPhoneApi}
-                                className="mt-2.5 px-3 py-1.5 rounded-full bg-violet-100 text-violet-700 text-[11px] font-bold disabled:opacity-50">
-                                {testingPhoneApi ? '测试中…' : '测试连接'}
-                            </button>
-                            {phoneApiTestResult && (
-                                <div className={`mt-2 rounded-xl px-2.5 py-2 text-[10.5px] leading-relaxed ${phoneApiTestResult.startsWith('连接成功') ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}`}>
-                                    {phoneApiTestResult}
-                                </div>
-                            )}
-                        </div>
-
-                        <div className="text-[10px] tracking-[0.18em] text-slate-400 px-1">选择 API</div>
-                        <button onClick={() => choosePhoneApi(null)}
-                            className={`w-full rounded-2xl border p-3 text-left transition ${phoneApiFollowsDefault ? 'border-violet-300 bg-violet-50' : 'border-slate-200 bg-white'}`}>
-                            <div className="flex items-center gap-2">
-                                <div className="min-w-0 flex-1">
-                                    <div className="text-[12px] font-bold text-slate-800">跟随聊天默认</div>
-                                    <div className="text-[10px] text-slate-400 truncate">{apiConfig?.model || '未配置'} · {apiHost(apiConfig?.baseUrl)}</div>
-                                </div>
-                                {phoneApiFollowsDefault && <span className="text-[10px] font-bold text-violet-600">✓ 使用中</span>}
-                            </div>
-                        </button>
-
-                        {apiPresets.length === 0 ? (
-                            <p className="px-1 text-[10.5px] leading-relaxed text-slate-400">“设置”里还没有保存的 API 预设。先保存预设，这里就能单独选择。</p>
-                        ) : apiPresets.map(preset => {
-                            const active = isSamePhoneApi(preset.config);
-                            return (
-                                <button key={preset.id} onClick={() => choosePhoneApi(preset.config)}
-                                    className={`w-full rounded-2xl border p-3 text-left transition ${active ? 'border-violet-300 bg-violet-50' : 'border-slate-200 bg-white'}`}>
-                                    <div className="flex items-center gap-2">
-                                        <div className="min-w-0 flex-1">
-                                            <div className="text-[12px] font-bold text-slate-800 truncate">{preset.name}</div>
-                                            <div className="text-[10px] text-slate-400 truncate">{preset.config.model || '未配置'} · {apiHost(preset.config.baseUrl)}</div>
-                                        </div>
-                                        {active && <span className="text-[10px] font-bold text-violet-600">✓ 使用中</span>}
-                                    </div>
-                                </button>
-                            );
-                        })}
-                    </div>
+                    <ApiSlotEditor
+                        slotName="查手机"
+                        value={rawPhoneSlot}
+                        onCommit={(next) => {
+                            setCheckPhoneApi(next ?? null);
+                            setRawPhoneSlot(next ?? null);
+                            setPhoneApiOverride(getCheckPhoneApi());
+                        }}
+                        followButtonLabel="跟随聊天默认"
+                        helperText="查手机与人格模拟共用此设置；未单独设置时跟随角色或全局聊天默认 API。"
+                        meta={{ appId: 'check_phone', appName: '查手机' }}
+                    />
                 </Modal>
             </div>
         );
@@ -3731,7 +3697,7 @@ ${olderText}
     // ============================================================
     const customActive = customApps.find(a => a.id === activeAppId);
     return (
-        <div className="absolute inset-0 bg-[#070809] overflow-hidden font-sans overscroll-none">
+        <div data-pet-scene={targetChar ? `在查看${targetChar.name}的手机` : '在挑选手机'} className="absolute inset-0 bg-[#070809] overflow-hidden font-sans overscroll-none">
             {activeAppId === 'home' ? renderDesktop() : (
                 <>
                     {activeAppId === 'chat' && renderChatList()}
@@ -3746,16 +3712,16 @@ ${olderText}
                     {activeAppId === 'aiagent' && renderAiAgent()}
                     {activeAppId === 'ai_session' && renderAiSession()}
                     {activeAppId === 'persona' && targetChar && (
-                        <PersonaSim targetChar={targetChar} onExit={() => setActiveAppId('home')} openLifeLog={() => setActiveAppId('lifelog')}
-                            sim={sim} onStart={runSim} onConsumed={() => personaSimStore.reset()} />
+                        <PersonaSim key={targetChar.id} targetChar={targetChar} onExit={() => setActiveAppId('home')} openLifeLog={() => setActiveAppId('lifelog')}
+                            sim={sim} onStart={runSim} onConsumed={() => personaSimStore.consume(sim)} />
                     )}
                     {activeAppId === 'lifelog' && targetChar && (
                         <LifeLog targetChar={targetChar} onBack={() => setActiveAppId('home')}
                             onRequestDelete={requestDeleteSimLog}
-                            onReplay={(log) => {
+                            onReplay={(log, action) => {
                                 if (!log.script) return;
                                 // 用存下来的脚本快照原样回放——直接喂给全局 store 的 ready 态
-                                personaSimStore.set({ status: 'ready', mode: log.mode, theme: log.theme, script: log.script, replay: true, charId: targetChar.id, charName: targetChar.name });
+                                personaSimStore.set({ status: 'ready', mode: log.mode, theme: log.theme, script: log.script, logId: log.id, startIndex: action === 'resume' ? getPersonaSimBeatIndex(log) : 0, charId: targetChar.id, charName: targetChar.name });
                                 setActiveAppId('persona');
                             }} />
                     )}
@@ -3803,9 +3769,10 @@ ${olderText}
                             <div className="px-4 py-2.5 text-[12px] text-white/50 border-b border-white/10 truncate">查手机记录：{evidenceMenu.record.title}</div>
                             <button
                                 onClick={() => void syncEvidenceRecordToChat(evidenceMenu.record)}
-                                disabled={!!evidenceMenu.record.systemMessageId}
+                                disabled={evidenceSyncBusy}
                                 className="w-full px-4 py-3.5 text-left text-[14px] text-sky-300 active:bg-white/5 transition flex items-center gap-3 disabled:text-white/30"
-                            ><PaperPlaneTilt size={17} /> {evidenceMenu.record.systemMessageId ? '已同步到私聊' : '同步到私聊'}</button>
+                            ><PaperPlaneTilt size={17} /> {evidenceSyncBusy ? '同步中…' : evidenceMenu.record.systemMessageId ? '检查并补同步到私聊' : '同步到私聊'}</button>
+                            <p className="px-4 pb-3 text-[11px] text-white/40">卡片删掉后可补发；私聊里仍有卡片时不会重复发送。</p>
                             <button onClick={() => {
                                 const record = evidenceMenu.record;
                                 setEvidenceMenu(null);
@@ -3949,8 +3916,8 @@ ${olderText}
             })()}
 
             {/* Create App Modal */}
-            <Modal isOpen={showCreateModal} title="安装自定义 App" onClose={() => setShowCreateModal(false)}
-                footer={<button onClick={handleCreateCustomApp} className="w-full py-3 bg-violet-500 text-white font-bold rounded-2xl">安装到桌面</button>}>
+            <Modal isOpen={showCreateModal} title={editingAppId ? '编辑自定义 App' : '安装自定义 App'} onClose={() => setShowCreateModal(false)}
+                footer={<button onClick={handleCreateCustomApp} disabled={!newAppName.trim() || !newAppPrompt.trim()} className="w-full py-3 bg-violet-500 text-white font-bold rounded-2xl disabled:opacity-40">{editingAppId ? '保存修改' : '安装到桌面'}</button>}>
                 <div className="space-y-4">
                     <div className="flex gap-4">
                         <div className="w-16 h-16 rounded-2xl flex items-center justify-center text-3xl shadow-md border border-white/10 shrink-0"
@@ -3997,42 +3964,49 @@ ${olderText}
                 </div>
             </Modal>
 
-            {/* 新建联系人 / 智能体 Modal */}
-            <Modal isOpen={showContactModal} title="添加联系人" onClose={() => setShowContactModal(false)}
-                footer={<button onClick={handleCreateContact} className="w-full py-3 bg-pink-500 text-white font-bold rounded-2xl">添加</button>}>
-                <div className="space-y-4">
-                    <div>
-                        <label className="text-[10px] font-bold text-slate-400 uppercase block mb-2">类型</label>
-                        <div className="grid grid-cols-2 gap-2">
-                            {([
-                                { id: 'npc', name: 'NPC', desc: '虚构路人' },
-                                { id: 'real', name: '真人', desc: '绑定神经链接角色' },
-                            ] as const).map(opt => {
-                                const active = ncKind === opt.id;
-                                return (
-                                    <button key={opt.id} type="button" onClick={() => setNcKind(opt.id)}
-                                        className={`text-left rounded-xl p-2.5 border transition ${active ? 'border-transparent bg-pink-500 text-white' : 'border-slate-200 bg-slate-50 text-slate-600'}`}>
-                                        <div className="text-[12px] font-bold leading-tight">{opt.name}</div>
-                                        <div className={`text-[9px] leading-tight ${active ? 'text-white/80' : 'text-slate-400'}`}>{opt.desc}</div>
-                                    </button>
-                                );
-                            })}
+            {/* 新建联系人：查手机通体深色，这里用 App 自己的深色面板（同长按菜单），不用白底通用 Modal；底部「取消」是出口 */}
+            {showContactModal && (
+                <div className="fixed inset-0 z-[100] flex items-center justify-center p-6 animate-fade-in">
+                    <div className="absolute inset-0 bg-black/40" onClick={() => setShowContactModal(false)} />
+                    <div role="dialog" aria-modal="true" aria-label="添加联系人" className="relative w-full max-w-sm rounded-[28px] bg-[#1c1d22] border border-white/10 shadow-2xl p-5 space-y-4 text-white animate-slide-up">
+                        <h3 className="text-[16px] font-semibold text-center text-white/90">添加联系人</h3>
+                        <div>
+                            <label className="text-[10px] font-bold text-white/40 block mb-2">类型</label>
+                            <div className="grid grid-cols-2 gap-2">
+                                {([
+                                    { id: 'npc', name: 'NPC', desc: '虚构路人' },
+                                    { id: 'real', name: '真人', desc: '绑定神经链接角色' },
+                                ] as const).map(opt => {
+                                    const active = ncKind === opt.id;
+                                    return (
+                                        <button key={opt.id} type="button" onClick={() => setNcKind(opt.id)}
+                                            className={`text-left rounded-xl p-2.5 border transition ${active ? 'border-transparent bg-pink-500 text-white' : 'border-white/10 bg-white/[0.04] text-white/70'}`}>
+                                            <div className="text-[12px] font-bold leading-tight">{opt.name}</div>
+                                            <div className={`text-[9px] leading-tight ${active ? 'text-white/80' : 'text-white/40'}`}>{opt.desc}</div>
+                                        </button>
+                                    );
+                                })}
+                            </div>
+                        </div>
+                        {ncKind === 'real' ? (
+                            <div>
+                                <label className="text-[10px] font-bold text-white/40 block mb-1">绑定真实角色</label>
+                                <select value={ncLinkedId} onChange={e => setNcLinkedId(e.target.value)} className="w-full px-3 py-2 bg-white/[0.05] border border-white/10 rounded-lg text-sm text-white/85 [color-scheme:dark] [&_option]:bg-[#1c1d22] [&_option]:text-white">
+                                    <option value="">— 选择一个角色 —</option>
+                                    {characters.filter(c => c.id !== targetChar?.id).map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                                </select>
+                                <p className="text-[9px] text-white/40 mt-1">真人之间可发起双向对话，对话会同步进对方的手机。</p>
+                            </div>
+                        ) : (
+                            <input value={ncName} onChange={e => setNcName(e.target.value)} placeholder="联系人名字（虚构）" className="w-full px-3 py-2 bg-white/[0.05] border border-white/10 rounded-lg text-sm text-white placeholder:text-white/30 focus:outline-none focus:border-pink-400/60" />
+                        )}
+                        <div className="flex gap-2.5 pt-1">
+                            <button onClick={() => setShowContactModal(false)} className="flex-1 py-3 rounded-2xl bg-white/[0.06] border border-white/10 text-white/70 font-semibold active:scale-95 transition-transform">取消</button>
+                            <button onClick={handleCreateContact} className="flex-1 py-3 rounded-2xl bg-pink-500 text-white font-bold active:scale-95 transition-transform">添加</button>
                         </div>
                     </div>
-                    {ncKind === 'real' ? (
-                        <div>
-                            <label className="text-[10px] font-bold text-slate-400 uppercase block mb-1">绑定真实角色</label>
-                            <select value={ncLinkedId} onChange={e => setNcLinkedId(e.target.value)} className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm">
-                                <option value="">— 选择一个角色 —</option>
-                                {characters.filter(c => c.id !== targetChar?.id).map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
-                            </select>
-                            <p className="text-[9px] text-slate-400 mt-1">真人之间可发起双向对话，对话会同步进对方的手机。</p>
-                        </div>
-                    ) : (
-                        <input value={ncName} onChange={e => setNcName(e.target.value)} placeholder="联系人名字（虚构）" className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm" />
-                    )}
                 </div>
-            </Modal>
+            )}
 
             {/* 改绑定 Modal：把联系人改绑到正确的真实角色 / 转为虚构（保留对话+备注+了解+好感） */}
             <Modal isOpen={showRebindModal} title="改绑定" onClose={() => setShowRebindModal(false)}>
@@ -4043,7 +4017,7 @@ ${olderText}
                         </p>
                         {/* 转为虚构 */}
                         <button
-                            onClick={() => handleRebindContact(selectedContact, { kind: 'npc' })}
+                            onClick={() => confirmRebindContact(selectedContact, { kind: 'npc' })}
                             disabled={selectedContact.kind === 'npc'}
                             className={`w-full flex items-center gap-2.5 rounded-xl p-3 border text-left transition ${selectedContact.kind === 'npc' ? 'border-slate-200 bg-slate-100 opacity-50' : 'border-slate-200 bg-slate-50 active:scale-[0.99]'}`}>
                             <span className="w-8 h-8 rounded-lg bg-slate-200 flex items-center justify-center text-slate-500 shrink-0"><User size={16} weight="bold" /></span>
@@ -4063,7 +4037,7 @@ ${olderText}
                                     const current = selectedContact.kind === 'real' && selectedContact.linkedCharId === rc.id;
                                     return (
                                         <button key={rc.id}
-                                            onClick={() => handleRebindContact(selectedContact, { kind: 'real', charId: rc.id })}
+                                            onClick={() => confirmRebindContact(selectedContact, { kind: 'real', charId: rc.id })}
                                             disabled={current}
                                             className={`w-full flex items-center gap-2.5 rounded-xl p-2.5 border text-left transition ${current ? 'border-pink-300 bg-pink-50' : 'border-slate-200 bg-slate-50 active:scale-[0.99]'}`}>
                                             <TokenImg value={rc.avatar} alt="" className="w-8 h-8 rounded-lg object-cover shrink-0" />
@@ -4084,9 +4058,17 @@ ${olderText}
                     <div className="flex gap-2">
                         <button onClick={() => {
                             const { contactId, topicId } = topicEdit;
-                            mutateContacts(cs => cs.map(c => c.id === contactId ? { ...c, topicBox: (c.topicBox || []).filter(t => t.id !== topicId) } : c));
-                            setTopicEdit(null);
-                            addToast('已删除该条记忆', 'success');
+                            askConfirm({
+                                title: '删除这段聊天记忆？',
+                                desc: '这段已总结的对话记忆删除后不可恢复。',
+                                confirmLabel: '删除',
+                                danger: true,
+                                onConfirm: () => {
+                                    mutateContacts(cs => cs.map(c => c.id === contactId ? { ...c, topicBox: (c.topicBox || []).filter(t => t.id !== topicId) } : c));
+                                    setTopicEdit(null);
+                                    addToast('已删除该条记忆', 'success');
+                                },
+                            });
                         }} className="px-4 py-3 bg-rose-500 text-white font-bold rounded-2xl">删除</button>
                         <button onClick={() => {
                             const { contactId, topicId, text } = topicEdit;
@@ -4106,24 +4088,11 @@ ${olderText}
             </Modal>
 
             {/* 通用二次确认弹窗：删除 / 移除 / 拉黑 / 清空都走这里 */}
-            <Modal
-                isOpen={!!confirmState}
-                title={confirmState?.title || ''}
-                onClose={() => setConfirmState(null)}
-                footer={
-                    <div className="flex gap-3 w-full">
-                        <button onClick={() => setConfirmState(null)}
-                            className="flex-1 py-3 bg-slate-100 text-slate-500 font-bold rounded-2xl active:scale-95 transition-transform">取消</button>
-                        <button onClick={() => { const cb = confirmState?.onConfirm; setConfirmState(null); cb?.(); }}
-                            className={`flex-1 py-3 font-bold rounded-2xl text-white active:scale-95 transition-transform ${confirmState?.danger ? 'bg-rose-500' : 'bg-pink-500'}`}>
-                            {confirmState?.confirmLabel || '确定'}
-                        </button>
-                    </div>
-                }>
-                <p className="text-[13px] text-slate-500 leading-relaxed text-center">{confirmState?.desc || '此操作无法撤销。'}</p>
-            </Modal>
+            {confirmDialog}
         </div>
     );
 };
 
 export default CheckPhone;
+import { useAppShortcut } from '../utils/appShortcutLaunch';
+import { AppID as ShortcutAppID } from '../types';

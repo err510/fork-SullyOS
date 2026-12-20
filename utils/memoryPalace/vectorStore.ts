@@ -8,10 +8,20 @@
 
 import type { EmbeddingConfig, MemoryNode, MemoryVector, RemoteVectorConfig } from './types';
 import { MemoryNodeDB, MemoryVectorDB, ensureFloat32 } from './db';
-import { getEmbeddings, cosineSimilarity } from './embedding';
+import { cosineSimilarity } from './embedding';
+import { getMemoryEmbeddings } from './memoryEmbeddings';
 import { upsertVector as remoteUpsert } from './supabaseVector';
 
 const DEDUP_THRESHOLD = 0.9;
+
+export interface VectorizeAndStoreResult {
+    stored: number;
+    skipped: number;
+    /** 实际写进库的节点 id，顺序同入参 */
+    storedIds: string[];
+    /** 和已有记忆（或同批更早一条）太像、没写进库的节点 id */
+    skippedIds: string[];
+}
 
 /**
  * 向量化并存储记忆节点
@@ -30,13 +40,16 @@ export async function vectorizeAndStore(
     nodes: MemoryNode[],
     embeddingConfig: EmbeddingConfig,
     remoteVectorConfig?: RemoteVectorConfig,
-    options: { skipDedup?: boolean } = {},
-): Promise<{ stored: number; skipped: number }> {
-    if (nodes.length === 0) return { stored: 0, skipped: 0 };
+    options: {
+        skipDedup?: boolean;
+        /** Commit related state in the same local transaction; remote publish still follows success only. */
+        commit?: (entries: { node: MemoryNode; vector: MemoryVector }[]) => Promise<void>;
+    } = {},
+): Promise<VectorizeAndStoreResult> {
+    if (nodes.length === 0) return { stored: 0, skipped: 0, storedIds: [], skippedIds: [] };
 
     // 1. 批量向量化
-    const texts = nodes.map(n => n.content);
-    const vectors = await getEmbeddings(texts, embeddingConfig);
+    const vectors = await getMemoryEmbeddings(nodes, embeddingConfig);
     if (vectors.length !== nodes.length || vectors.some(vector => !vector.length || !Array.from(vector).every(Number.isFinite))) {
         throw new Error('Embedding 返回的向量不完整或无效，本次没有写入记忆');
     }
@@ -45,8 +58,7 @@ export async function vectorizeAndStore(
     const charId = nodes[0].charId;
     const existingVectors = options.skipDedup ? [] : await MemoryVectorDB.getAllByCharId(charId);
 
-    let stored = 0;
-    let skipped = 0;
+    const skippedIds: string[] = [];
     const entries: { node: MemoryNode; vector: MemoryVector }[] = [];
 
     for (let i = 0; i < nodes.length; i++) {
@@ -62,7 +74,7 @@ export async function vectorizeAndStore(
 
         if (isDuplicate) {
             console.log(`♻️ [VectorStore] Skipping duplicate memory: "${node.content.slice(0, 30)}..."`);
-            skipped++;
+            skippedIds.push(node.id);
             continue;
         }
 
@@ -78,11 +90,10 @@ export async function vectorizeAndStore(
 
         // 将新向量也加入已有列表，后续去重时可以检测同批次内的重复
         existingVectors.push(memoryVector);
-
-        stored++;
     }
 
-    await MemoryNodeDB.saveVectorizedMany(entries);
+    if (options.commit) await options.commit(entries);
+    else await MemoryNodeDB.saveVectorizedMany(entries);
     const committedIds = new Set(entries.map(entry => entry.node.id));
     for (const node of nodes) if (committedIds.has(node.id)) node.embedded = true;
     // Only publish remote state after the local batch committed successfully.
@@ -92,8 +103,9 @@ export async function vectorizeAndStore(
         }
     }
 
-    console.log(`✅ [VectorStore] Stored ${stored}, skipped ${skipped} duplicates`);
-    return { stored, skipped };
+    const storedIds = entries.map(entry => entry.node.id);
+    console.log(`✅ [VectorStore] Stored ${storedIds.length}, skipped ${skippedIds.length} duplicates`);
+    return { stored: storedIds.length, skipped: skippedIds.length, storedIds, skippedIds };
 }
 
 export interface UpdateStoredMemoryNodeResult {
@@ -123,6 +135,14 @@ export async function updateStoredMemoryNode(
 
     if (!contentChanged) {
         await MemoryNodeDB.save(updated);
+        if (
+            updated.embedded
+            && remoteVectorConfig?.enabled
+            && remoteVectorConfig.initialized
+            && (typeof localStorage === 'undefined' || !localStorage.getItem('os_remote_vector_config'))
+        ) {
+            MemoryNodeDB.syncRemoteMetadataMany([updated], remoteVectorConfig);
+        }
         return { node: updated, reembedded: false };
     }
 
@@ -198,8 +218,7 @@ export async function rebuildAllVectors(
     console.log(`🔄 [VectorStore] 开始重建 ${embeddedNodes.length} 条向量（${embeddingConfig.model}）...`);
 
     // 批量 embedding
-    const texts = embeddedNodes.map(n => n.content);
-    const vectors = await getEmbeddings(texts, embeddingConfig);
+    const vectors = await getMemoryEmbeddings(embeddedNodes, embeddingConfig);
 
     // 逐条替换
     for (let i = 0; i < embeddedNodes.length; i++) {

@@ -10,16 +10,18 @@ import Modal from '../components/os/Modal';
 import TokenImg from '../components/os/TokenImg';
 import { isImageValue } from '../utils/blobRef';
 import { safeResponseJson, extractJson } from '../utils/safeApi';
+import { isTruncatedCompletionAtOutputLimit, MIN_FIXED_OUTPUT_TOKENS, outputLimitIncompleteMessage } from '../utils/outputLimit';
 import { normalizeMessageContent } from '../utils/messageFormat';
-import { injectMemoryPalace, ingestDiaryToPalace, type DiaryIngestResult } from '../utils/memoryPalace/pipeline';
+import { injectMemoryPalace, ingestDiaryToPalace, resolveMemoryPalaceLlm, type DiaryIngestResult } from '../utils/memoryPalace/pipeline';
 import { getRoomLabel } from '../utils/memoryPalace/types';
 import { Sparkle, Archive } from '@phosphor-icons/react';
 import { CharacterGroupFilterBar, filterCharactersByGroup, GROUP_FILTER_ALL } from '../components/character/CharacterGroupFilter';
 import { trackEvent } from '../utils/analytics';
 import JournalAppearanceButton, { JournalAppearanceStyle } from '../components/journal/JournalAppearanceEditor';
 import JournalThemeArtwork from '../components/journal/JournalThemeArtwork';
+import { useConfirmDialog } from '../hooks/useConfirmDialog';
+import BackButton from '../components/os/BackButton';
 
-const INTRO_SEEN_KEY = 'journal_app_intro_seen_v4';
 
 const TWEMOJI_BASE = 'https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72';
 const twemojiUrl = (codepoint: string) => `${TWEMOJI_BASE}/${codepoint}.png`;
@@ -35,9 +37,16 @@ const PAPER_STYLES = [
     { id: 'pink', name: '少女', css: 'bg-pink-50', text: 'text-slate-700', style: { backgroundImage: 'radial-gradient(#fbcfe8 2px, transparent 2px)', backgroundSize: '30px 30px' } },
 ];
 
+// 纸张按钮只有 32px，直接套整页的纹理只露出一两根线，四个按钮看起来一样；这里按比例缩小纹理当预览
+const PAPER_SWATCH_PREVIEW: Record<string, React.CSSProperties> = {
+    grid: { backgroundImage: 'linear-gradient(#cbd5e1 1px, transparent 1px), linear-gradient(90deg, #cbd5e1 1px, transparent 1px)', backgroundSize: '7px 7px', backgroundPosition: 'center' },
+    dot: { backgroundImage: 'radial-gradient(#94a3b8 1px, transparent 1.2px)', backgroundSize: '6px 6px', backgroundPosition: 'center' },
+    lined: { backgroundImage: 'repeating-linear-gradient(transparent, transparent 5px, #cbd5e1 5px, #cbd5e1 6px)' },
+};
+
 const DEFAULT_STICKERS = [
     twemojiUrl('2728'), twemojiUrl('1f496'), twemojiUrl('1f338'), twemojiUrl('1f380'), twemojiUrl('1f370'),
-    twemojiUrl('1f431'), twemojiUrl('1f436'), twemojiUrl('2601-fe0f'), twemojiUrl('1f319'), twemojiUrl('2b50'),
+    twemojiUrl('1f431'), twemojiUrl('1f436'), twemojiUrl('2601'), twemojiUrl('1f319'), twemojiUrl('2b50'),
     twemojiUrl('1f3b5'), twemojiUrl('1f33f'), twemojiUrl('1f353'), twemojiUrl('1f9f8'), twemojiUrl('1f388'),
     twemojiUrl('1f48c'), twemojiUrl('1f4a4'), twemojiUrl('1f97a'), twemojiUrl('1f621'), twemojiUrl('1f62d'),
 ];
@@ -70,6 +79,7 @@ const getLocalDateStr = () => {
 
 const JournalApp: React.FC = () => {
     const { closeApp, characters, activeCharacterId, apiConfig, addToast, userProfile, updateCharacter, memoryPalaceConfig, characterGroups, theme } = useOS();
+    const { requestConfirm, confirmDialog } = useConfirmDialog({ portal: true });
     // 预览草稿只活在当前 JournalApp 会话里，不写 theme/localStorage。状态放在
     // App 顶层，才能在选择页、列表页与书写页之间切换时继续预览同一套 CSS。
     const [previewJournalAppearance, setPreviewJournalAppearance] = useState<JournalAppearance | undefined>();
@@ -94,14 +104,6 @@ const JournalApp: React.FC = () => {
     const [currentEntry, setCurrentEntry] = useState<DiaryEntry | null>(null);
     const [selectedDate, setSelectedDate] = useState<string>(getLocalDateStr());
 
-    // Onboarding popup (一次性)
-    const [showIntro, setShowIntro] = useState<boolean>(() => {
-        try { return !localStorage.getItem(INTRO_SEEN_KEY); } catch { return false; }
-    });
-    const dismissIntro = () => {
-        try { localStorage.setItem(INTRO_SEEN_KEY, '1'); } catch {}
-        setShowIntro(false);
-    };
 
     // Editor State
     const [isThinking, setIsThinking] = useState(false);
@@ -127,8 +129,6 @@ const JournalApp: React.FC = () => {
     const [customStickers, setCustomStickers] = useState<{name: string, url: string}[]>([]);
     const [showImportModal, setShowImportModal] = useState(false);
     const [importText, setImportText] = useState('');
-    const [deletingSticker, setDeletingSticker] = useState<{name: string, url: string} | null>(null);
-    const [deletingDiary, setDeletingDiary] = useState<DiaryEntry | null>(null);
     const longPressTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     // --- Data Loading ---
@@ -156,6 +156,14 @@ const JournalApp: React.FC = () => {
         setMode('calendar');
         loadDiaries(char.id);
     };
+    useAppShortcut(ShortcutAppID.Journal, (intent, isCurrent) => {
+        const target = characters.find(c => c.id === intent.characterId);
+        setSelectedChar(target || null); setCurrentEntry(null); setDiaries([]);
+        setMode(target ? 'calendar' : 'select');
+        if (target) void DB.getDiariesByCharId(target.id).then(items => {
+            if (isCurrent()) setDiaries(items.sort((a, b) => b.date.localeCompare(a.date)));
+        }).catch(() => { if (isCurrent()) addToast('日记读取失败，请重试', 'error'); });
+    });
 
     const openEntry = (date: string) => {
         const existing = diaries.find(d => d.date === date);
@@ -242,14 +250,23 @@ const JournalApp: React.FC = () => {
         trackEvent('导入自定义贴纸');
     };
 
-    const handleDeleteStickerAsset = async () => {
-        if (deletingSticker) {
-            await DB.deleteJournalSticker(deletingSticker.name); // Changed Store
-            setCustomStickers(prev => prev.filter(s => s.name !== deletingSticker.name));
-            setDeletingSticker(null);
-            addToast('贴纸已删除', 'success');
-            trackEvent('删除一个自定义贴纸');
-        }
+    const handleDeleteStickerAsset = async (sticker: {name: string, url: string}) => {
+        const ok = await requestConfirm({
+            title: '删除贴纸素材',
+            message: (
+                <>
+                    <img src={sticker.url} alt="" className="block w-16 h-16 object-contain rounded-lg bg-slate-100 border mb-2" />
+                    确定要删除这个贴纸素材吗？已经贴进日记的不受影响。
+                </>
+            ),
+            confirmText: '删除',
+            variant: 'danger',
+        });
+        if (!ok) return;
+        await DB.deleteJournalSticker(sticker.name); // Changed Store
+        setCustomStickers(prev => prev.filter(s => s.name !== sticker.name));
+        addToast('贴纸已删除', 'success');
+        trackEvent('删除一个自定义贴纸');
     };
 
     // 把一条 diary 序列化成 score_card payload（含纸张样式名等卡片显示需要的字段）
@@ -318,8 +335,15 @@ const JournalApp: React.FC = () => {
         if (!options.silent) addToast('日记已保存', 'success');
     };
 
-    const handleDeleteDiary = async () => {
-        if (!deletingDiary || !selectedChar) return;
+    const handleDeleteDiary = async (deletingDiary: DiaryEntry) => {
+        if (!selectedChar) return;
+        const ok = await requestConfirm({
+            title: '删除日记',
+            message: `确定删除 ${deletingDiary.date} 的日记吗？删除后无法恢复。`,
+            confirmText: '删除',
+            variant: 'danger',
+        });
+        if (!ok) return;
         // 同步删除聊天里的卡片（如果之前发过）
         if (deletingDiary.chatCardMessageId) {
             try { await DB.deleteMessage(deletingDiary.chatCardMessageId); }
@@ -327,7 +351,6 @@ const JournalApp: React.FC = () => {
         }
         await DB.deleteDiary(deletingDiary.id);
         await loadDiaries(selectedChar.id);
-        setDeletingDiary(null);
         addToast('日记已删除', 'success');
         trackEvent('删除一篇日记');
     };
@@ -419,7 +442,7 @@ const JournalApp: React.FC = () => {
     // Long press handler for drawer items
     const handleDrawerTouchStart = (s: {name: string, url: string}) => {
         longPressTimer.current = setTimeout(() => {
-            setDeletingSticker(s);
+            void handleDeleteStickerAsset(s);
         }, 600);
     };
 
@@ -433,6 +456,7 @@ const JournalApp: React.FC = () => {
     // --- AI Interaction ---
 
     const handleExchange = async () => {
+
         if (!currentEntry || !selectedChar || !apiConfig.apiKey) {
             addToast('配置错误或内容为空', 'error');
             return;
@@ -443,6 +467,15 @@ const JournalApp: React.FC = () => {
         }
 
         const isRewrite = Boolean(currentEntry.charPage);
+        if (isRewrite) {
+            const confirmed = await requestConfirm({
+                title: '重新写角色日记？',
+                message: '现有的角色日记回复与上面贴的贴纸将被覆盖。',
+                confirmText: '重新写',
+                variant: 'warning',
+            });
+            if (!confirmed) return;
+        }
         setIsThinking(true);
         addToast(isRewrite ? `正在请 ${selectedChar.name} 重新写这篇日记…` : `正在请 ${selectedChar.name} 写交换日记…`, 'info');
         trackEvent(isRewrite ? '重新生成角色日记' : '邀请角色交换日记');
@@ -510,13 +543,20 @@ Structure:
                 headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiConfig.apiKey}` },
                 body: JSON.stringify({
                     model: apiConfig.model,
-                    messages: ContextBuilder.buildCharacterRequest(characterContextInput, [
+                    messages: (await ContextBuilder.buildCharacterRequest({ ...characterContextInput, scene: 'apps.journal' }, [
                         { role: 'system', content: systemPrompt },
                         { role: 'user', content: `Users Diary:\n${currentEntry.userPage.text}` }
-                    ]),
+                    ])),
                     temperature: 0.85
-                })
-            });
+                }),
+                __sullyMeta: {
+                    appId: 'journal',
+                    appName: '交换日记',
+                    charId: selectedChar.id,
+                    charName: selectedChar.name,
+                    purpose: '交换日记回信',
+                },
+            } as RequestInit);
 
             if (!response.ok) throw new Error('API Error');
             const data = await safeResponseJson(response);
@@ -622,13 +662,22 @@ ${charPart}
                 headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiConfig.apiKey}` },
                 body: JSON.stringify({
                     model: apiConfig.model,
-                    messages: ContextBuilder.buildCharacterRequest(characterContextInput, [{ role: 'user', content: prompt }]),
+                    messages: (await ContextBuilder.buildCharacterRequest({ ...characterContextInput, scene: 'memory.summary' }, [{ role: 'user', content: prompt }])),
                     temperature: 0.4,
-                    max_tokens: 1200,
+                    max_tokens: MIN_FIXED_OUTPUT_TOKENS,
                 }),
-            });
+                __sullyMeta: {
+                    appId: 'journal',
+                    appName: '交换日记',
+                    charId: selectedChar.id,
+                    charName: selectedChar.name,
+                    purpose: '日记归档总结',
+                },
+            } as RequestInit);
             if (!response.ok) throw new Error(`主 API 失败 (${response.status})`);
-            const data = await safeResponseJson(response);
+            const data = await safeResponseJson(response, undefined, { fixedOutputLimit: true });
+            // 半句总结不存：归档之后补不回来
+            if (isTruncatedCompletionAtOutputLimit(data)) throw new Error(outputLimitIncompleteMessage(true));
             let s = (data.choices?.[0]?.message?.content || '').trim();
             s = s.replace(/^["'「『]|["'」』]$/g, '').trim();
             if (!s) throw new Error('归档总结为空');
@@ -645,7 +694,7 @@ ${charPart}
                         diary.date,
                         diary.userPage.text,
                         diary.charPage?.text || '',
-                        memoryPalaceConfig?.lightLLM as any,
+                        resolveMemoryPalaceLlm(memoryPalaceConfig?.lightLLM, apiConfig),
                         userProfile.name,
                     );
                 } catch (e: any) {
@@ -809,42 +858,17 @@ ${charPart}
                 </div>
             ) : (
                 <>
-                    <p className="text-sm">写完日记后，点击下方按钮<br/>邀请 {selectedChar?.name} 交换日记。</p>
+                    <p className="text-sm">写完今天的日记，<br/>邀请 {selectedChar?.name} 和你交换。</p>
                     <button
                         onClick={handleExchange}
                         className="px-6 py-3 bg-amber-500 hover:bg-amber-400 text-white text-sm font-bold rounded-full shadow-[0_0_20px_rgba(245,158,11,0.3)] active:scale-95 transition-all mt-2"
                     >
-                        查看 TA 的今日
+                        邀请 TA 交换日记
                     </button>
                 </>
             )}
         </div>
     );
-
-    // 一次性弹窗:讲清楚新版交换日记的行为变化(自动同步 / 归档移到列表 / 宫殿入向量)
-    const introModal = showIntro ? (
-        <Modal
-            isOpen={showIntro}
-            title="交换日记 · 更新了"
-            onClose={dismissIntro}
-            footer={
-                <button onClick={dismissIntro} className="w-full py-3 bg-amber-500 text-white font-bold rounded-2xl active:scale-95 transition-transform">
-                    我知道了
-                </button>
-            }
-        >
-            <div className="space-y-3 text-sm text-slate-700 leading-relaxed">
-                <p className="font-bold text-amber-700">几个新变化,先看一眼:</p>
-                <div className="rounded-2xl bg-amber-50 border border-amber-100 px-4 py-3 space-y-2">
-                    <p><span className="font-bold text-amber-700">① 自动同步聊天:</span> 角色回复了你的日记之后,会自动变成一张漂亮卡片出现在和这个角色的聊天里 —— 不用再手动发送。你之后在日记本里改文字 / 删日记,聊天里那张卡片也会跟着同步。</p>
-                    <p><span className="font-bold text-amber-700">② 单向日记不进记忆:</span> 如果你只是单方面写给角色看(没让 ta 回复),这一篇就不会进入任何记忆,按以前的方式存着就好。</p>
-                    <p><span className="font-bold text-amber-700">③ 新日记不用管归档:</span> 本次更新<b>之后</b>新写的日记走的就是上面"自动同步聊天"那条线 —— 卡片进了聊天后，系统会像处理普通消息一样自动帮你整理。不需要也<b>不应该</b>再手动归档一次。所以新日记你看不到归档入口, 这是故意的。</p>
-                    <p><span className="font-bold text-amber-700">④ 老日记还能手动归档:</span> 本次更新<b>之前</b>留下的老日记里, 如果是角色回复过的, <b>点进那篇日记, 右上角会有一个"归档"按钮</b>, 点一下就行 —— 就会把这篇日记整理进角色的记忆里，开了记忆宫殿的角色会记得更细。</p>
-                </div>
-                <p className="text-xs text-slate-400">这条提示只出现一次。</p>
-            </div>
-        </Modal>
-    ) : null;
 
     // 归档结果弹窗: 让用户清楚知道生成了哪些内容、被送去了哪里
     const archiveResultModal = archiveResult ? (() => {
@@ -963,14 +987,11 @@ ${charPart}
         return (
             <div className={`sully-journal-root sully-journal-select h-full w-full bg-amber-50 flex flex-col font-light${journalLayoutClass}`}>
                 <JournalAppearanceStyle appearance={effectiveJournalAppearance} />
-                {introModal}
                 {archiveResultModal}
                 <JournalThemeArtwork preset={effectiveJournalPreset} scene="select" />
-                <div className="sully-journal-header border-b border-amber-100 bg-amber-50/80 backdrop-blur-sm sticky top-0 z-20 shrink-0" style={{ paddingTop: 'var(--chrome-top)' }}>
+                <div className="sully-journal-header border-b border-amber-100 bg-amber-50/80 backdrop-blur-sm sticky top-0 z-20 shrink-0" data-statusbar-tone={effectiveJournalPreset === 'sakura' ? 'light' : undefined} style={{ paddingTop: 'var(--chrome-top)' }}>
                     <div className="h-12 px-6 flex items-center justify-between">
-                        <button onClick={closeApp} aria-label="返回桌面" className="sully-journal-back p-2 -ml-2 rounded-full hover:bg-amber-100/50 active:scale-90 transition-transform">
-                            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-6 h-6 text-amber-900"><path strokeLinecap="round" strokeLinejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5" /></svg>
-                        </button>
+                        <BackButton onClick={closeApp} aria-label="返回桌面" className="sully-journal-back text-amber-900" />
                         <span className="sully-journal-header-title font-bold text-amber-900 text-lg tracking-wide">选择日记本</span>
                         <JournalAppearanceButton compact {...journalAppearanceButtonProps} />
                     </div>
@@ -991,6 +1012,7 @@ ${charPart}
                         </div>
                     ))}
                 </div>
+                {confirmDialog}
             </div>
         );
     }
@@ -999,14 +1021,11 @@ ${charPart}
         return (
             <div className={`sully-journal-root sully-journal-calendar h-full w-full bg-white flex flex-col font-light relative${journalLayoutClass}`}>
                 <JournalAppearanceStyle appearance={effectiveJournalAppearance} />
-                {introModal}
                 {archiveResultModal}
                 <JournalThemeArtwork preset={effectiveJournalPreset} scene="calendar" />
-                <div className="sully-journal-calendar-hero pb-6 px-6 bg-amber-500 shadow-lg shrink-0 rounded-b-[2rem] z-20" style={{ paddingTop: 'max(3rem, var(--safe-top))' }}>
+                <div className="sully-journal-calendar-hero pb-6 px-6 bg-amber-500 shadow-lg shrink-0 rounded-b-[2rem] z-20" data-statusbar-tone={['original', 'letterpress', 'sakura'].includes(effectiveJournalPreset) ? 'light' : undefined} style={{ paddingTop: 'max(3rem, var(--chrome-top))' }}>
                     <div className="flex justify-between items-start mb-4">
-                         <button onClick={() => setMode('select')} aria-label="返回日记本选择" className="sully-journal-back text-white/80 hover:text-white transition-colors">
-                            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-6 h-6"><path strokeLinecap="round" strokeLinejoin="round" d="M10.5 19.5 3 12m0 0 7.5-7.5M3 12h18" /></svg>
-                         </button>
+                         <BackButton onClick={() => setMode('select')} aria-label="返回日记本选择" className="sully-journal-back text-white/80 hover:text-white" />
                          <JournalAppearanceButton tone="dark" compact {...journalAppearanceButtonProps} />
                     </div>
                     <div className="sully-journal-calendar-heading text-white">
@@ -1043,7 +1062,7 @@ ${charPart}
                                 <button
                                     onClick={(e) => {
                                         e.stopPropagation();
-                                        setDeletingDiary(d);
+                                        void handleDeleteDiary(d);
                                     }}
                                     className="w-8 h-8 rounded-full text-slate-400 hover:text-red-500 hover:bg-red-50 transition-colors flex items-center justify-center"
                                     title="删除日记"
@@ -1058,21 +1077,7 @@ ${charPart}
                     </div>
                 </div>
 
-                <Modal 
-                    isOpen={!!deletingDiary}
-                    title="删除日记"
-                    onClose={() => setDeletingDiary(null)}
-                    footer={
-                        <div className="flex gap-2 w-full">
-                            <button onClick={() => setDeletingDiary(null)} className="flex-1 py-3 bg-slate-100 text-slate-500 rounded-2xl font-bold">取消</button>
-                            <button onClick={handleDeleteDiary} className="flex-1 py-3 bg-red-500 text-white rounded-2xl font-bold">删除</button>
-                        </div>
-                    }
-                >
-                    <p className="text-sm text-slate-600">
-                        确定删除 {deletingDiary?.date} 的日记吗？删除后无法恢复。
-                    </p>
-                </Modal>
+                {confirmDialog}
             </div>
         );
     }
@@ -1081,16 +1086,13 @@ ${charPart}
     return (
         <div className={`sully-journal-root sully-journal-write h-full w-full bg-[#1a1a1a] flex flex-col relative overflow-hidden${journalLayoutClass}`}>
             <JournalAppearanceStyle appearance={effectiveJournalAppearance} />
-            {introModal}
             {archiveResultModal}
             <JournalThemeArtwork preset={effectiveJournalPreset} scene="write" />
 
             {/* Editor Header */}
-            <div className="sully-journal-editor-header bg-[#1a1a1a]/90 backdrop-blur-md text-white shrink-0 z-30" style={{ paddingTop: 'var(--chrome-top)' }}>
+            <div className="sully-journal-editor-header bg-[#1a1a1a]/90 backdrop-blur-md text-white shrink-0 z-30" data-statusbar-tone="light" style={{ paddingTop: 'var(--chrome-top)' }}>
                 <div className="h-12 px-4 flex items-center justify-between">
-                    <button onClick={() => setMode('calendar')} aria-label="返回日记列表" className="sully-journal-back p-2 -ml-2 text-white/60 hover:text-white rounded-full active:bg-white/10 transition-colors">
-                        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor" className="w-6 h-6"><path strokeLinecap="round" strokeLinejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5" /></svg>
-                    </button>
+                    <BackButton onClick={() => setMode('calendar')} aria-label="返回日记列表" className="sully-journal-back text-white/60 hover:text-white" />
                     <div className="flex gap-3">
                         <JournalAppearanceButton tone="dark" compact {...journalAppearanceButtonProps} />
                         {/* Toggle Char Sticker Visibility Button */}
@@ -1203,7 +1205,9 @@ ${charPart}
                                 key={s.id} 
                                 onClick={() => { updatePage({ paperStyle: s.id }, activeTab); trackEvent('切换日记纸张样式', { paperStyle: s.id }); }}
                                 className={`sully-journal-paper-swatch w-8 h-8 rounded-full border border-white/10 transition-transform active:scale-90 ${s.css}`}
+                                style={PAPER_SWATCH_PREVIEW[s.id]}
                                 title={s.name}
+                                aria-label={s.name}
                             />
                         ))}
                     </div>
@@ -1250,7 +1254,7 @@ ${charPart}
                                     onMouseDown={() => handleDrawerTouchStart(s)}
                                     onMouseUp={handleDrawerTouchEnd}
                                     onMouseLeave={handleDrawerTouchEnd}
-                                    onContextMenu={(e) => { e.preventDefault(); setDeletingSticker(s); }}
+                                    onContextMenu={(e) => { e.preventDefault(); void handleDeleteStickerAsset(s); }}
                                     className="p-2 bg-white/5 rounded-xl border border-white/5 flex items-center justify-center relative active:scale-95 transition-transform"
                                 >
                                     <img src={s.url} className="w-8 h-8 object-contain pointer-events-none" />
@@ -1264,7 +1268,7 @@ ${charPart}
             {/* Sticker Import Modal */}
             <Modal 
                 isOpen={showImportModal} title="添加日记贴纸" onClose={() => setShowImportModal(false)}
-                footer={<button onClick={handleImportStickers} className="w-full py-3 bg-white/10 text-white font-bold rounded-2xl hover:bg-white/20 transition-all">确认添加</button>}
+                footer={<button onClick={handleImportStickers} className="w-full py-3 bg-slate-900 text-white font-bold rounded-2xl hover:bg-slate-800 transition-all">确认添加</button>}
             >
                 <div className="space-y-3">
                     <p className="text-xs text-slate-500">格式：贴纸名称--图片URL (每行一个)</p>
@@ -1277,18 +1281,11 @@ ${charPart}
                 </div>
             </Modal>
 
-            {/* Sticker Delete Confirmation Modal */}
-            <Modal 
-                isOpen={!!deletingSticker} title="删除贴纸素材" onClose={() => setDeletingSticker(null)}
-                footer={<div className="flex gap-2 w-full"><button onClick={() => setDeletingSticker(null)} className="flex-1 py-3 bg-slate-100 text-slate-500 rounded-2xl font-bold">取消</button><button onClick={handleDeleteStickerAsset} className="flex-1 py-3 bg-red-500 text-white rounded-2xl font-bold">删除</button></div>}
-            >
-                <div className="flex flex-col items-center gap-3 py-2">
-                    {deletingSticker && <img src={deletingSticker.url} className="w-16 h-16 object-contain rounded-lg bg-slate-100 border" />}
-                    <p className="text-sm text-slate-600">确定要删除这个贴纸素材吗？(不会影响已使用的日记)</p>
-                </div>
-            </Modal>
+            {confirmDialog}
         </div>
     );
 };
 
 export default JournalApp;
+import { useAppShortcut } from '../utils/appShortcutLaunch';
+import { AppID as ShortcutAppID } from '../types';

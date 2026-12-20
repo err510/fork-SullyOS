@@ -2,6 +2,39 @@ import { describe, it, expect } from 'vitest';
 import { parseDirectorActions, parseSummaryYaml, parseGroupTopicBox, stripSkipMarker } from './parse';
 
 describe('parseDirectorActions', () => {
+    const members = [{id: 'c1', name: '聂廷'}, {id: 'c2', name: '阿.青(二)'}];
+    it('恢复截图中的时间、引用和按姓名发言，并保留逐条气泡', () => {
+        const raw = `<think>聂廷：不要显示思考</think>
+[约 1 分钟前] [聂廷 引用了 Charlie 说的「我不喜欢蒜苗」，并回复了 ↓]
+聂廷：回锅肉不放蒜苗还能叫回锅肉？
+[约 1 分钟前] 聂廷：我买两个不辣的。 [阿.青(二)：收到]
+[聂廷：门反锁给拧开。]`;
+        expect(parseDirectorActions(raw, members)).toEqual([
+            {charId: 'c1', content: '[[QUOTE: 我不喜欢蒜苗]]\n回锅肉不放蒜苗还能叫回锅肉？'},
+            {charId: 'c1', content: '我买两个不辣的。'},
+            {charId: 'c2', content: '收到'},
+            {charId: 'c1', content: '门反锁给拧开。'},
+        ]);
+    });
+    it('无姓名、重名、陌生人、用户和未闭合思考不猜归属', () => {
+        expect(parseDirectorActions('没有标明是谁说的', members)).toEqual([]);
+        expect(parseDirectorActions('<think>聂廷：思考', members)).toEqual([]);
+        expect(parseDirectorActions('聂廷：你好', [...members, {id: 'c3', name: '聂廷'}])).toEqual([]);
+        expect(parseDirectorActions('聂廷：第一行\n第二行\nCharlie：用户话\n用户续行\n路人：不要\n阿.青(二)：最后', members)).toEqual([
+            {charId: 'c1', content: '第一行\n第二行'}, {charId: 'c2', content: '最后'},
+        ]);
+    });
+    it('按姓名恢复时群友和成员一起认，群友和成员重名时两个都不认', () => {
+        const withNpc = [...members, {id: 'npc_a', name: '阿杰'}];
+        expect(parseDirectorActions('聂廷：走了\n阿杰：+1', withNpc)).toEqual([
+            {charId: 'c1', content: '走了'}, {charId: 'npc_a', content: '+1'},
+        ]);
+        expect(parseDirectorActions('聂廷：走了', [...members, {id: 'npc_b', name: '聂廷'}])).toEqual([]);
+    });
+    it('优先采用结构化输出，正文中的角色名不被拆散', () => {
+        expect(parseDirectorActions('[{"charId":"c1","content":"阿.青(二)：这是引用"}]', members))
+            .toEqual([{charId: 'c1', content: '阿.青(二)：这是引用'}]);
+    });
     it('标准 JSON 数组直接解析', () => {
         const raw = '[{"charId": "c1", "content": "早啊"}, {"charId": "c2", "content": "困死了"}]';
         expect(parseDirectorActions(raw)).toEqual([
@@ -59,6 +92,13 @@ describe('stripSkipMarker（轮流发言模式的输出）', () => {
     it('只有思考块和 [[SKIP]]、或思考块没写完就断了，都算本轮不说话', () => {
         expect(stripSkipMarker('<thinking>还是算了</thinking>[[SKIP]]')).toEqual({ skipped: true, content: '' });
         expect(stripSkipMarker('<thinking>想到一半被截断')).toEqual({ skipped: true, content: '' });
+    });
+
+    it('开标签带属性、闭合标签带空格的思考块也能剥掉', () => {
+        expect(stripSkipMarker('<think foo="x">草稿</think>\n好')).toEqual({ skipped: false, content: '好' });
+        expect(stripSkipMarker('<thinking>草稿</ thinking >\n好')).toEqual({ skipped: false, content: '好' });
+        expect(parseDirectorActions('<think type="cot">[{"charId": "c2", "content": "草稿"}]</think >[{"charId": "c1", "content": "正式"}]'))
+            .toEqual([{ charId: 'c1', content: '正式' }]);
     });
 });
 

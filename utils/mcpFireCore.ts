@@ -386,6 +386,7 @@ export const createMcpSessionState = (): McpSessionState =>
 
 /** 一次请求的目标：最终 URL + 请求头构造。浏览器侧包代理，worker 侧直连。 */
 export interface McpTransportTarget {
+    signal?: AbortSignal;
     url: string;
     headers: (
         sessionId: string | null,
@@ -478,10 +479,13 @@ const postCore = async (
     timeoutMs: number,
     expectResponse = true,
 ): Promise<{ response: McpJsonRpcResponse | null }> => {
+    target.signal?.throwIfAborted();
     const headers = target.headers(session.sessionId, session.protocolVersion);
 
     let resp: Response;
     const controller = new AbortController();
+    const abort = () => controller.abort(target.signal?.reason);
+    target.signal?.addEventListener('abort', abort, { once: true });
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
     try {
         try {
@@ -489,6 +493,7 @@ const postCore = async (
                 method: 'POST', headers, body: JSON.stringify(body), signal: controller.signal,
             });
         } catch (e: any) {
+            target.signal?.throwIfAborted();
             if (controller.signal.aborted) {
                 throw new Error(`MCP 请求超时（${Math.round(timeoutMs / 1000)} 秒）`);
             }
@@ -501,7 +506,8 @@ const postCore = async (
         const readText = async (): Promise<string> => {
             try { return await resp.text(); }
             catch (e) {
-                if (controller.signal.aborted) {
+            target.signal?.throwIfAborted();
+            if (controller.signal.aborted) {
                     throw new Error(`MCP 请求超时（${Math.round(timeoutMs / 1000)} 秒）`);
                 }
                 throw e;
@@ -513,12 +519,13 @@ const postCore = async (
 
         if (resp.status === 401 || resp.status === 403) {
             const txt = await readText().catch(() => '');
-            throw new Error(`MCP 鉴权失败 (${resp.status}): Token 可能无效或过期。${txt.slice(0, 120)}`);
+            const summary = summarizeMcpHttpBody(txt, 120);
+            throw new Error(`MCP 鉴权失败 (${resp.status}): Token 可能无效或过期。${summary}`);
         }
         if (resp.status === 202) return { response: null };
         if (!resp.ok) {
             const txt = await readText().catch(() => '');
-            throw new Error(`MCP HTTP ${resp.status}: ${txt.slice(0, 200)}`);
+            throw new Error(`MCP HTTP ${resp.status}: ${summarizeMcpHttpBody(txt, 200)}`);
         }
         if (!expectResponse) return { response: null };
 
@@ -530,6 +537,7 @@ const postCore = async (
             const text = await readText();
             return { response: parseResp(text, ct) };
         } catch (e) {
+            target.signal?.throwIfAborted();
             if (controller.signal.aborted) {
                 throw new Error(`MCP 请求超时（${Math.round(timeoutMs / 1000)} 秒）`);
             }
@@ -537,7 +545,37 @@ const postCore = async (
         }
     } finally {
         clearTimeout(timeoutId);
+        target.signal?.removeEventListener('abort', abort);
     }
+};
+
+const summarizeMcpHttpBody = (txt: string, maxLen: number): string => {
+    const trimmed = (txt || '').trim();
+    if (!trimmed) return '';
+    if (/^\s*<(?:!doctype|html|head|body)\b/i.test(trimmed)) {
+        const title = trimmed.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]?.replace(/\s+/g, ' ').trim() || '';
+        const h1 = trimmed.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1]?.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim() || '';
+        const ray = trimmed.match(/Ray ID:\s*<strong[^>]*>([^<]+)<\/strong>/i)?.[1]?.trim() || '';
+        const parts = [title, h1 && h1 !== title ? h1 : '', ray ? `Ray ID: ${ray}` : ''].filter(Boolean);
+        return (parts.join(' · ') || '网关返回 HTML 错误页').slice(0, maxLen);
+    }
+    return trimmed.slice(0, maxLen);
+};
+const formatMcpRpcError = (err: any): string => {
+    if (typeof err === 'string') return err.trim() || '未知错误';
+    const code = err?.code !== undefined ? `[${err.code}]: ` : '';
+    const message = err?.message || '未知错误';
+    let dataText = '';
+    if (err?.data !== undefined && err?.data !== null && err?.data !== '') {
+        if (typeof err.data === 'string') {
+            dataText = err.data.trim();
+        } else {
+            try { dataText = JSON.stringify(err.data); } catch { dataText = String(err.data); }
+        }
+    }
+    if (dataText.length > 400) dataText = `${dataText.slice(0, 400)}…`;
+    const suffix = dataText && !message.includes(dataText) ? `（${dataText}）` : '';
+    return `${code}${message}${suffix}`;
 };
 
 const initializeCore = async (
@@ -551,7 +589,7 @@ const initializeCore = async (
         clientInfo: { name: 'sullyos', title: 'SullyOS', version: '1.0.0' },
     });
     const { response } = await postCore(target, session, initReq, timeoutMs);
-    if (response?.error) throw new Error(`Initialize 失败: ${response.error.message}`);
+    if (response?.error) throw new Error(`Initialize 失败 ${formatMcpRpcError(response.error)}`);
 
     const negotiated = String(
         response?.result?.protocolVersion || MCP_LATEST_HANDSHAKE_PROTOCOL_VERSION,
@@ -604,7 +642,7 @@ export const discoverMcpToolsCore = async (
     await ensureInitializedCore(target, session, timeoutMs);
     opts.onStage?.('tools');
     const { response } = await postCore(target, session, buildRpcRequest(session, 'tools/list'), timeoutMs);
-    if (response?.error) throw new Error(`tools/list 失败: ${response.error.message}`);
+    if (response?.error) throw new Error(`tools/list 失败 ${formatMcpRpcError(response.error)}`);
     const tools = response?.result?.tools;
     if (!Array.isArray(tools)) return [];
     return tools.map((t: any) => ({
@@ -714,12 +752,15 @@ export const callMcpToolCore = async (
     toolName: string,
     args: Record<string, any> = {},
     opts: {
+        signal?: AbortSignal;
         timeoutMs?: number;
         inputSchema?: any;
         /** 日志里显示的服务器名，缺省用目标 URL 的主机名 */
         serverLabel?: string;
     } = {},
 ): Promise<McpToolResult> => {
+    target = { ...target, signal: opts.signal ?? target.signal };
+    target.signal?.throwIfAborted();
     const timeoutMs = opts.timeoutMs ?? MCP_REQUEST_TIMEOUT_MS;
     const normalizedArgs = normalizeMcpToolArguments(args, opts.inputSchema);
     const finish = (result: McpToolResult): McpToolResult => {
@@ -759,7 +800,7 @@ export const callMcpToolCore = async (
             }
         }
         if (!response) return finish({ success: false, error: '空响应' });
-        if (response.error) return finish({ success: false, error: `MCP 错误 [${response.error.code}]: ${response.error.message}` });
+        if (response.error) return finish({ success: false, error: `MCP 错误 ${formatMcpRpcError(response.error)}` });
 
         const result = response.result;
         if (result?.resultType === 'input_required') {
@@ -772,7 +813,10 @@ export const callMcpToolCore = async (
         if (result?.content && Array.isArray(result.content)) {
             const textParts = result.content.filter((c: any) => c?.type === 'text').map((c: any) => c.text || '');
             const fullText = textParts.join('\n').trim();
-            if (result.isError) return finish({ success: false, error: fullText || 'MCP 工具执行失败', rawText: fullText });
+            if (result.isError) {
+                const boundedErr = fullText.length > 20_000 ? `${fullText.slice(0, 20_000)}…(已截断)` : fullText;
+                return finish({ success: false, error: boundedErr || 'MCP 工具执行失败', rawText: boundedErr });
+            }
             try {
                 return finish({ success: true, data: JSON.parse(fullText), rawText: fullText });
             } catch {
@@ -781,7 +825,11 @@ export const callMcpToolCore = async (
         }
         return finish({ success: true, data: result });
     } catch (e: any) {
-        return finish({ success: false, error: e?.message || String(e) });
+        target.signal?.throwIfAborted();
+        const errMsg = e instanceof Error ? (e.message || e.name) : typeof e === 'string' ? e : (() => {
+            try { return JSON.stringify(e).slice(0, 300); } catch { return String(e); }
+        })();
+        return finish({ success: false, error: errMsg || 'MCP 调用失败' });
     }
 };
 
@@ -859,6 +907,12 @@ export const buildMcpFireTools = <S extends McpFireServer>(
 };
 
 /**
+ * MCP 模式的末尾小提醒（注入 messages 末尾，防长对话把纪律冲掉）。
+ * 前台聊天和 worker 拼的请求共用这一份，两边末尾读到的是同一句。
+ */
+export const MCP_TAIL_REMINDER = `[MCP 工具 ON · 永远用角色语气回复别空回; 工具只能走 function calling 接口、严禁写成正文文字; 工具结果别复读 JSON; 用户最新消息里已明确要求的操作视为已确认，否则副作用操作先确认]`;
+
+/**
  * 后台 fire 的 MCP 工具说明块（worker 到点拼进 user prompt 尾部）。
  *
  * native 模式（默认）：tools 参数已随请求声明，这里只列来源和纪律——与前台
@@ -869,7 +923,15 @@ export const buildMcpFireTools = <S extends McpFireServer>(
  */
 export const buildMcpFireBlock = <S extends McpFireServer>(
     resolve: Map<string, McpResolvedToolCore<S>>,
-    opts: { mode: 'native' | 'text'; userName?: string },
+    opts: {
+        mode: 'native' | 'text';
+        userName?: string;
+        /**
+         * chat = 即时对话：这一轮是用户在等回复，抬头不提主动消息。
+         * 缺省按 fire（定时 / 后台任务）写，旧调用点行为不变。
+         */
+        context?: 'chat' | 'fire';
+    },
 ): string => {
     if (!resolve.size) return '';
     const userName = opts.userName || '用户';
@@ -894,11 +956,11 @@ export const buildMcpFireBlock = <S extends McpFireServer>(
     return [
         '',
         '---',
-        `【外部工具 —— ${userName} 在设置里给你连了 MCP 工具服务器，主动消息里也可以用】`,
+        `【外部工具 —— ${userName} 在设置里给你连了 MCP 工具服务器${opts.context === 'chat' ? '' : '，主动消息里也可以用'}】`,
         howTo,
         '纪律：不需要就别硬调；没收到系统返回前不要声称工具成功，也不要编造结果；工具失败就换个方式或如实带过；结果只挑相关部分用角色语气转述，别复读 JSON。',
         '多步任务：先做必要检查，随后立刻调用能推进目标的动作工具；不要反复读取同一份说明或状态。执行动作后可以再次检查新状态，并继续到目标完成或工具明确失败。',
-        `副作用操作：${userName} 本轮已经明确要求执行的视为已确认；没有明确要求时才先确认。`,
+        `副作用操作：${userName} 在最新消息里已经明确要求执行的视为已确认；没有明确要求时才先确认。`,
         '可用工具：',
         ...lines,
         '---',

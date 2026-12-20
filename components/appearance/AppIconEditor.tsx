@@ -3,7 +3,11 @@
 // 见 docs/superpowers/specs/2026-08-09-pwa-custom-icon-design.md
 
 import React, { useState, useRef, useCallback } from 'react';
+import NativeAppIconEditor from './NativeAppIconEditor';
+import { isAndroidAppIcon } from '../../utils/nativeAppIcon';
+import { packageHas } from '../../utils/iosPackage';
 import { useOS } from '../../context/OSContext';
+import { useConfirmDialog } from '../../hooks/useConfirmDialog';
 import { processImageToBlob } from '../../utils/file';
 import { putImageBlob, useBlobRefUrl } from '../../utils/blobRef';
 import { isStandaloneDisplayMode } from '../../utils/iosStandalone';
@@ -11,9 +15,11 @@ import { injectPwaIcon, clearPwaIcon, PWA_ICON_APP_ID, PWA_CLASSIC_ICON_VALUE, P
 
 type Mode = 'upload' | 'url';
 
-const AppIconEditor: React.FC = () => {
+const PwaAppIconEditor: React.FC = () => {
   const { customIcons, setCustomIcon, addToast } = useOS();
+  const { requestConfirm, confirmDialog } = useConfirmDialog({ portal: true });
   const currentValue: string | undefined = customIcons[PWA_ICON_APP_ID];
+  const hasCustomUpload = Boolean(currentValue && currentValue !== PWA_CLASSIC_ICON_VALUE);
 
   const [mode, setMode] = useState<Mode>('upload');
   const [urlInput, setUrlInput] = useState('');
@@ -78,7 +84,7 @@ const AppIconEditor: React.FC = () => {
       if (!resp.ok) throw new Error(`服务器返回 ${resp.status}`);
       const contentType = resp.headers.get('content-type') || '';
       if (!contentType.startsWith('image/')) {
-        throw new Error('链接指向的不是图片（Content-Type: ' + contentType + '）');
+        throw new Error('该链接指向的不是图片文件，请填写图片直链');
       }
       const fetchedBlob = await resp.blob();
       // 通过 processImageToBlob 统一压缩到 512px
@@ -96,18 +102,44 @@ const AppIconEditor: React.FC = () => {
 
   // ── 重置 ───────────────────────────────────────────────────
 
-  const handleReset = useCallback(async () => {
+  const performReset = useCallback(async () => {
     await setCustomIcon(PWA_ICON_APP_ID, undefined);
     clearPwaIcon();
     addToast('PWA 图标已恢复默认', 'info');
   }, [setCustomIcon, addToast]);
 
+  const handleReset = useCallback(async () => {
+    if (!hasCustomUpload) {
+      await performReset();
+      return;
+    }
+    const ok = await requestConfirm({
+      title: '恢复默认 PWA 图标？',
+      message: '将清除当前自定义或已选的 PWA 图标，恢复为默认水母图标。',
+      confirmText: '确认重置',
+      variant: 'warning',
+    });
+    if (!ok) return;
+    await performReset();
+  }, [hasCustomUpload, requestConfirm, performReset]);
+
   const chooseBuiltin = async (classic: boolean) => {
     if (processing) return;
+    if (!classic && !currentValue) return;
+    if (classic && currentValue === PWA_CLASSIC_ICON_VALUE) return;
+    if (hasCustomUpload) {
+      const ok = await requestConfirm({
+        title: `切换为「${classic ? '经典' : '水母'}」图标？`,
+        message: '将清除当前上传的自定义 PWA 图标。',
+        confirmText: '确认切换',
+        variant: 'warning',
+      });
+      if (!ok) return;
+    }
     setProcessing(true);
     try {
       if (classic) await saveIcon(PWA_CLASSIC_ICON_VALUE);
-      else await handleReset();
+      else await performReset();
     } catch { addToast('图标保存失败，请重试', 'error'); }
     finally { setProcessing(false); }
   };
@@ -154,7 +186,7 @@ const AppIconEditor: React.FC = () => {
           </div>
           {currentValue && (
             <button
-              onClick={handleReset}
+              onClick={() => void handleReset()}
               className="text-xs text-red-400 hover:text-red-500 mt-1"
               disabled={processing}
             >
@@ -263,8 +295,13 @@ const AppIconEditor: React.FC = () => {
           </div>
         </div>
       )}
+      {confirmDialog}
     </section>
   );
 };
 
-export default AppIconEditor;
+export default function AppIconEditor() {
+  // iOS 包不带主屏图标编辑器（原因见 docs/ios-package.md）；已保存的图标数据不动。
+  if (!packageHas('homeIconEditor')) return null;
+  return isAndroidAppIcon() ? <NativeAppIconEditor /> : <PwaAppIconEditor />;
+}

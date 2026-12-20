@@ -18,6 +18,7 @@ import {
   UploadSimple,
 } from '@phosphor-icons/react';
 import { useOS } from '../../context/OSContext';
+import { useHomeShortcuts, type HomeShortcut } from './HomeShortcuts';
 import { AppID, type AvatarTouchRegion, type CompanionStartupSettings, type CompanionTouchReaction, type CompanionTouchSettings, type DailySchedule } from '../../types';
 import { Icons, INSTALLED_APPS } from '../../constants';
 import VRMVideoCallStage from '../call/VRMVideoCallStage';
@@ -54,7 +55,7 @@ import {
 } from '../../utils/avatarPerformance';
 import { deleteBlobRef, deleteBlobRefIfUnreferenced, isBlobRef, putImageBlob, useBlobRefUrl } from '../../utils/blobRef';
 import TokenImg from './TokenImg';
-import { hslToHex, hueFromGradient, hueFromImage, normalizeHue } from '../../utils/dominantHue';
+import { hslToHex, hueFromGradient, hueFromImage, normalizeHue, rgbToHsl } from '../../utils/dominantHue';
 import { characterHasVoice } from '../../utils/ttsRouter';
 import { CallAudioFeed } from '../../utils/callAudioFeed';
 import { VOICE_LANGUAGE_OPTIONS, voiceLanguageAnalyticsValue, voiceLanguageLabel } from '../../utils/voiceLanguage';
@@ -123,6 +124,7 @@ import {
 } from '../../utils/builtinSullyLive2D';
 import {
   companionAvatarSource,
+  companionPortraitConfig,
   companionSkinSetPatchValue,
   listCompanionDateOutfits,
   normalizeCompanionSkinSetId,
@@ -139,6 +141,7 @@ import {
   saveCompanionTouchPreset,
 } from '../../utils/companionPresets';
 import { deleteCompanionVoiceBlob } from '../../utils/companionVoiceAssets';
+import { useConfirmDialog } from '../../hooks/useConfirmDialog';
 
 // ── 时段氛围：陪伴桌面按虚拟时间换天色（晨曦 / 白日 / 黄昏 / 夜晚）──
 interface DayPeriod {
@@ -320,10 +323,9 @@ const compactCompanionHudText = (value: string | undefined, fallback: string, li
 // ── 打字机：台词逐字浮现（按真实流逝时间推进；用 interval 而不是 rAF，
 // 页面暂时不合成帧（后台/锁屏）也能走完，回到前台不会卡在半截）──
 const useTypewriter = (text: string, charsPerSecond = 24): { shown: string; done: boolean } => {
-  const [count, setCount] = useState(0);
+  const [count, setCount] = useState(1);
   useEffect(() => {
-    setCount(0);
-    if (!text) return;
+    if (text.length <= 1) return;
     const startedAt = window.performance.now();
     const timer = window.setInterval(() => {
       const chars = 1 + Math.floor((window.performance.now() - startedAt) / (1000 / charsPerSecond));
@@ -340,7 +342,49 @@ interface CompanionLine {
   translation?: string;
   label: string;
   kind: 'startup' | 'touch';
+  touchNonce?: number;
 }
+
+// Only the dialogue ticks while typing. Keep the full line in layout so the
+// bottom-anchored frame doesn't move when text wraps or controls appear.
+const CompanionDialogueContent = ({ text, translation, uiTint, onNext, pending }: {
+  text: string;
+  translation?: string;
+  uiTint: string;
+  onNext?: () => void;
+  pending: boolean;
+}) => {
+  const typed = useTypewriter(text);
+  return (
+    <>
+      <div className="min-h-[2.5rem] whitespace-pre-line text-[13px] font-medium leading-[1.72] text-white/90" style={{ minHeight: '3.44em' }}>
+        {typed.shown}
+        {!typed.done && (
+          <>
+            <span aria-hidden className="absolute ml-0.5 h-[1em] w-[2px] translate-y-[0.35em]" style={{ background: uiTint, animation: 'companion-cursor 800ms step-end infinite' }} />
+            <span aria-hidden style={{ visibility: 'hidden' }}>{text.slice(typed.shown.length)}</span>
+          </>
+        )}
+      </div>
+      {translation && translation !== text && (
+        <div className="mt-1.5 whitespace-pre-line border-t border-white/8 pt-1.5 text-[10px] leading-relaxed text-white/48" style={{ visibility: typed.done ? 'visible' : 'hidden' }} data-testid="companion-dialogue-translation">
+          {translation}
+        </div>
+      )}
+      {onNext && (
+        <button
+          onClick={onNext}
+          disabled={!typed.done || pending}
+          className="mt-1.5 inline-flex items-center gap-1 text-[9px] font-medium active:scale-95"
+          style={{ color: uiTint, visibility: typed.done ? 'visible' : 'hidden' }}
+          data-testid="companion-next-cached-reaction"
+        >
+          <ArrowClockwise size={11} /> 换一句 · 本地轮播
+        </button>
+      )}
+    </>
+  );
+};
 
 const companionPerformanceCueText = (line: string, translation = '') => (
   `${line.trim()}\u0000${translation.trim()}`
@@ -398,7 +442,11 @@ const COMPANION_STAR_APPS: Array<{
   .filter(app => app.id !== AppID.CharCreatorDev || import.meta.env.DEV)
   .map(app => ({ id: app.id, label: app.name, icon: app.icon as keyof typeof Icons }));
 
-const CompanionHome: React.FC = () => {
+export type FrameShortcut = (
+  area: 'rail' | 'dock', action: AppID | (() => void), label: string, icon: React.ReactNode, detail?: string,
+) => { props: React.ButtonHTMLAttributes<HTMLButtonElement>; label: string; icon: React.ReactNode; detail?: string };
+
+const CompanionHome: React.FC<{covered?: boolean}> = ({covered=false}) => {
   const {
     characters,
     activeCharacterId,
@@ -410,15 +458,22 @@ const CompanionHome: React.FC = () => {
     theme,
     virtualTime,
     updateCharacter,
+    saveLive2DAction,
     isDataLoaded,
     lastMsgTimestamp,
+    unreadMessages,
   } = useOS();
+  const shortcut = useHomeShortcuts();
+  const hasUnread = useMemo(() => Object.values(unreadMessages).some(count => count > 0), [unreadMessages]);
   const character = useMemo(
     () => characters.find(item => item.id === activeCharacterId) || characters[0] || null,
     [characters, activeCharacterId],
   );
   const activeCompanionSource = companionAvatarSource(character);
   const staticCompanionActive = activeCompanionSource === 'upload' || activeCompanionSource === 'date';
+  const [portraitConfigDraft, setPortraitConfigDraft] = useState(() => companionPortraitConfig(character));
+  const [portraitPerformance, setPortraitPerformance] = useState(DEFAULT_AVATAR_PERFORMANCE);
+  useEffect(() => { setPortraitPerformance(DEFAULT_AVATAR_PERFORMANCE); }, [character?.id, activeCompanionSource]);
   const [motionState, setMotionState] = useState<AvatarMotionState>('idle');
   const startupAlreadyPlayed = Boolean(character && companionStartupPlayedThisSession.has(character.id));
   const [performance, setPerformance] = useState<AvatarPerformanceDirection>(() => (
@@ -427,8 +482,7 @@ const CompanionHome: React.FC = () => {
   const [startupHeadLocked, setStartupHeadLocked] = useState(() => !startupAlreadyPlayed);
   const [line, setLine] = useState<CompanionLine | null>(null);
   const [lastHit, setLastHit] = useState<AvatarTouchHit | null>(null);
-  const [ripple, setRipple] = useState<{ nonce: number; x: number; y: number; force: number } | null>(null);
-  const [touchBanner, setTouchBanner] = useState<{ nonce: number; text: string; x: number; y: number } | null>(null);
+  const [touchBanner, setTouchBanner] = useState<{ nonce: number; text: string; x: number; y: number; force: number } | null>(null);
   const [touchSettingsOpen, setTouchSettingsOpen] = useState(false);
   const [appStarOpen, setAppStarOpen] = useState(false);
   const [scheduleViewerOpen, setScheduleViewerOpen] = useState(false);
@@ -479,6 +533,7 @@ const CompanionHome: React.FC = () => {
   const [touchRegionEditingZone, setTouchRegionEditingZone] = useState<AvatarTouchZone>('face');
   const [cropDraft, setCropDraft] = useState<AvatarStageCrop>(() => character?.videoAvatar?.companionCrop || DEFAULT_STAGE_CROP);
   const [frameStyle, setFrameStyle] = useState<CompanionFrameStyleId>(loadCompanionFrameStyle);
+  const { requestConfirm, confirmDialog } = useConfirmDialog({ portal: true });
   const editingRef = useRef(false);
   editingRef.current = editing;
   const busyRef = useRef(false);
@@ -643,14 +698,16 @@ const CompanionHome: React.FC = () => {
     [backgroundPreset],
   );
   const palette = useMemo(() => {
+    const manual = /^#[0-9a-f]{6}$/i.test(character?.companionThemeColor || '') ? character!.companionThemeColor! : undefined;
+    const manualHsl = manual ? rgbToHsl(parseInt(manual.slice(1, 3), 16), parseInt(manual.slice(3, 5), 16), parseInt(manual.slice(5, 7), 16)) : undefined;
     const baseHue = normalizeHue(theme.hue ?? 267);
-    const saturation = Math.min(74, Math.max(32, theme.saturation ?? 46));
+    const saturation = manualHsl ? manualHsl[1] * 100 : Math.min(74, Math.max(32, theme.saturation ?? 46));
     const sceneHue = backgroundHue ?? presetHue ?? baseHue;
-    const accentHue = charHue ?? sceneHue;
+    const accentHue = manualHsl?.[0] ?? charHue ?? sceneHue;
     const accentLightness = Math.min(78, Math.max(68, (theme.lightness ?? 64) + 7));
     return {
-      accent: hslToHex(accentHue, Math.max(52, saturation), accentLightness),
-      ambient: backgroundPreset?.tint || hslToHex(sceneHue, Math.max(44, saturation), 64),
+      accent: manual || hslToHex(accentHue, Math.max(52, saturation), accentLightness),
+      ambient: manual || backgroundPreset?.tint || hslToHex(sceneHue, Math.max(44, saturation), 64),
       baseTop: hslToHex(baseHue, Math.max(34, saturation - 5), 16),
       baseMid: hslToHex(baseHue, Math.max(28, saturation - 11), 9),
       baseBottom: hslToHex(baseHue, Math.max(24, saturation - 15), 4),
@@ -659,6 +716,7 @@ const CompanionHome: React.FC = () => {
       shadow: hslToHex(accentHue, Math.max(18, saturation - 27), 4),
     };
   }, [
+    character?.companionThemeColor,
     backgroundHue,
     backgroundPreset?.tint,
     charHue,
@@ -816,7 +874,7 @@ const CompanionHome: React.FC = () => {
     durationMs: number,
   ) => {
     clearCompanionPerformanceCues();
-    if (!cues?.length) return;
+    if (!cues?.length || staticCompanionActive) return;
     expandAvatarPerformanceCueBeats(cues, durationMs).forEach(beat => {
       const direction = normalizeCompanionStartupPerformance(beat.direction);
       if (beat.delayMs <= 40) {
@@ -856,7 +914,7 @@ const CompanionHome: React.FC = () => {
     const translation = normalizeCompanionDialogue(startup?.translation || '', character?.name || '');
     const spokenText = translation || text;
     const cues = companionPerformanceCuePackMatches(text, translation, startup?.performanceCueText, startup?.performanceCues as AvatarPerformanceCue[] | undefined)
-      ? startup.performanceCues as AvatarPerformanceCue[] | undefined
+      ? startup?.performanceCues as AvatarPerformanceCue[] | undefined
       : undefined;
     const timer = window.setTimeout(() => {
       if (!mountedRef.current || busyRef.current || editingRef.current) return;
@@ -868,6 +926,7 @@ const CompanionHome: React.FC = () => {
         return;
       }
       setStartupHeadLocked(true);
+      setPortraitPerformance(normalizeCompanionStartupPerformance(cues?.[0]?.direction || startup.performance));
       setLine({ text, translation: translation || undefined, label: '开场演出', kind: 'startup' });
       setPerformance(normalizeCompanionStartupPerformance(cues?.[0]?.direction || startup.performance));
       setMotionState('speaking');
@@ -886,8 +945,8 @@ const CompanionHome: React.FC = () => {
 
   const accentColor = palette.accent;
   const staticPortraitValue = useMemo(
-    () => character ? resolveCompanionPortrait(character, performance.emotion, performance.faces || []) : undefined,
-    [character, performance.emotion, performance.faces],
+    () => character ? resolveCompanionPortrait(character, portraitPerformance.emotion, portraitPerformance.faces || []) : undefined,
+    [character, portraitPerformance],
   );
   const touchPackContentLabel = activeCompanionSource === 'upload'
     ? '台词'
@@ -1043,10 +1102,11 @@ const CompanionHome: React.FC = () => {
     const input = document.createElement('input');
     input.type = 'file';
     input.style.display = 'none';
+    // VRM 不做系统类型过滤，避免 iOS 把模型置灰；saveAvatarModel 会校验扩展名和文件头。
     input.accept = activeCompanionSource === 'upload'
       ? '.png,.gif,image/png,image/gif'
       : character.videoAvatar?.format === 'vrm'
-        ? '.vrm,model/gltf-binary'
+        ? ''
         : '.zip,application/zip';
     document.body.appendChild(input);
     const removeInput = () => { if (input.parentElement) input.remove(); };
@@ -1158,7 +1218,8 @@ const CompanionHome: React.FC = () => {
     setLine(null);
     setPerformance(DEFAULT_AVATAR_PERFORMANCE);
     setMotionState('idle');
-    setEditingPanel(staticCompanionActive ? 'stage' : 'character');
+    setPortraitConfigDraft(companionPortraitConfig(character));
+    setEditingPanel('character');
     setCompositionFramingMode('base');
     setFramingDraft(companionFraming || defaultCompanionFraming);
     setFaceFramingDraft(makeFaceFramingSeed());
@@ -1182,6 +1243,19 @@ const CompanionHome: React.FC = () => {
   };
   const saveCompositionEditor = () => {
     if (!character) return;
+    if (staticCompanionActive) {
+      const source = activeCompanionSource as 'upload' | 'date';
+      updateCharacter(character.id, prev => ({
+        companionAvatar: {
+          version: 1, source, ...prev.companionAvatar,
+          portraitConfigs: { ...prev.companionAvatar?.portraitConfigs, [source]: portraitConfigDraft },
+        },
+      }));
+      setEditing(false);
+      setCompositionEditorCollapsed(false);
+      addToast('当前形象模式的位置已保存', 'success');
+      return;
+    }
     updateCharacter(character.id, prev => (
       prev.videoAvatar ? {
         videoAvatar: {
@@ -1231,9 +1305,18 @@ const CompanionHome: React.FC = () => {
     setFrameStyle(nextStyle);
     saveCompanionFrameStyle(nextStyle);
   };
-  const applyCompanionBackground = async (value?: string) => {
+  const applyCompanionBackground = async (value?: string, skipConfirm = false) => {
     if (!character) return;
     const previous = character.companionBackground;
+    if (!skipConfirm && previous && isBlobRef(previous) && previous !== value) {
+      const ok = await requestConfirm({
+        title: value ? '替换自定义舞台背景？' : '移除自定义舞台背景？',
+        message: '当前的本地背景图片将被删除，且无法恢复。',
+        confirmText: value ? '确认替换' : '确认移除',
+        variant: 'danger',
+      });
+      if (!ok) return;
+    }
     updateCharacter(character.id, { companionBackground: value });
     // 背景令牌只被这个字段引用，替换/清除后旧 Blob 直接删掉，不留孤儿
     if (previous && isBlobRef(previous) && previous !== value) await deleteBlobRef(previous);
@@ -1254,7 +1337,7 @@ const CompanionHome: React.FC = () => {
           addToast('图片超过 20 MB，请压缩后再用作背景', 'error');
           return;
         }
-        await applyCompanionBackground(await putImageBlob(file));
+        await applyCompanionBackground(await putImageBlob(file), true);
         addToast('桌面背景已更新', 'success');
       } catch (error: any) {
         addToast(error?.message || '背景导入失败', 'error');
@@ -1266,7 +1349,7 @@ const CompanionHome: React.FC = () => {
   };
 
   const showTouchBanner = (hit: AvatarTouchHit, text: string) => {
-    setTouchBanner({ nonce: hit.nonce, text, x: hit.normalizedX, y: hit.normalizedY });
+    setTouchBanner({ nonce: hit.nonce, text, x: hit.normalizedX, y: hit.normalizedY, force: resolveAvatarTouchForce(hit) });
     if (touchBannerTimerRef.current !== null) window.clearTimeout(touchBannerTimerRef.current);
     touchBannerTimerRef.current = window.setTimeout(() => setTouchBanner(null), 1_650);
   };
@@ -1385,10 +1468,17 @@ const CompanionHome: React.FC = () => {
     addToast(`已切换触摸预设「${preset.name}」`, 'success');
   };
 
-  const deleteStartupPreset = () => {
+  const deleteStartupPreset = async () => {
     if (!character || !selectedStartupPresetId || settingsGenerating) return;
     const preset = character.companionTouchSettings?.startupPresets?.find(item => item.id === selectedStartupPresetId);
-    if (!preset || !window.confirm(`删除开场预设「${preset.name}」？`)) return;
+    if (!preset) return;
+    const ok = await requestConfirm({
+      title: `删除开场预设「${preset.name}」？`,
+      message: '将删除这条已保存的开场预设，当前编辑器里的草稿内容仍会保留。',
+      confirmText: '确认删除',
+      variant: 'danger',
+    });
+    if (!ok) return;
     const before = companionTouchSettingsBase();
     const after = removeCompanionStartupPreset(before, selectedStartupPresetId);
     updateCharacter(character.id, { companionTouchSettings: after });
@@ -1398,10 +1488,17 @@ const CompanionHome: React.FC = () => {
     addToast('开场预设已删除；当前草稿仍保留', 'success');
   };
 
-  const deleteTouchPreset = () => {
+  const deleteTouchPreset = async () => {
     if (!character || !selectedTouchPresetId || settingsGenerating) return;
     const preset = character.companionTouchSettings?.touchPresets?.find(item => item.id === selectedTouchPresetId);
-    if (!preset || !window.confirm(`删除触摸预设「${preset.name}」？`)) return;
+    if (!preset) return;
+    const ok = await requestConfirm({
+      title: `删除触摸预设「${preset.name}」？`,
+      message: '将删除这条已保存的触摸预设，当前反馈配置仍会保留。',
+      confirmText: '确认删除',
+      variant: 'danger',
+    });
+    if (!ok) return;
     const before = companionTouchSettingsBase();
     const after = removeCompanionTouchPreset(before, selectedTouchPresetId);
     updateCharacter(character.id, { companionTouchSettings: after });
@@ -1555,6 +1652,7 @@ const CompanionHome: React.FC = () => {
       startupPerformanceCueText,
       startupPerformanceCues,
     ) ? startupPerformanceCues : [];
+    setPortraitPerformance(normalizeCompanionStartupPerformance(cues[0]?.direction || startupPerformance));
     setPerformance(normalizeCompanionStartupPerformance(cues[0]?.direction || startupPerformance));
     setMotionState('speaking');
     scheduleCompanionPerformanceCues(cues, companionLineFallbackDuration(text.length));
@@ -1868,17 +1966,14 @@ const CompanionHome: React.FC = () => {
     lastTouchAtRef.current = now;
     if (touchDialogueTimerRef.current !== null) window.clearTimeout(touchDialogueTimerRef.current);
     setAppStarOpen(false);
-    setLine(null);
     touchVoiceNonceRef.current = hit.nonce;
     stopTouchVoice();
     setLastHit(hit);
-    const touchForce = resolveAvatarTouchForce(hit);
     const keepBuiltinSullyHeadClose = (direction: AvatarPerformanceDirection): AvatarPerformanceDirection => (
       isBuiltinSullyLive2D(character.videoAvatar) && (hit.zone === 'head' || hit.zone === 'face')
         ? { ...direction, camera: 'close' }
         : direction
     );
-    setRipple({ nonce: hit.nonce, x: hit.normalizedX, y: hit.normalizedY, force: touchForce });
     showTouchBanner(hit, `你戳了戳${character.name}的${avatarTouchTargetLabel(hit)}`);
     setPerformance(applyAvatarTouchForce(keepBuiltinSullyHeadClose(buildImmediateTouchPerformance(hit.zone)), hit));
     setMotionState('speaking');
@@ -1887,6 +1982,7 @@ const CompanionHome: React.FC = () => {
     const enabled = settings?.enabledZones?.includes(hit.zone);
     const reactions = settings?.reactions?.[hit.zone] || [];
     if (!enabled || !reactions.length) {
+      setLine(null);
       settleAfter(18);
       addToast(`“${avatarTouchZoneLabel(hit.zone)}”还没有本地反馈，点右侧触摸设置生成一次即可`, 'info');
       return;
@@ -1899,16 +1995,18 @@ const CompanionHome: React.FC = () => {
     const translation = normalizeCompanionDialogue(reaction.translation || '', character.name);
     const spokenText = translation || text;
     if (!text) {
+      setLine(null);
       settleAfter(18);
       addToast('这条缓存台词为空，请在触摸设置中补生成反馈包', 'error');
       return;
     }
 
-    // Let the fast local touch impulse land before the cached dialogue takes
-    // over. This timer never calls the API; repeated taps simply replace it.
+    // Keep the current dialogue mounted until the local touch impulse finishes.
+    // A new hit replaces the pending line, even if its cached text is identical.
     touchDialogueTimerRef.current = window.setTimeout(() => {
       if (!mountedRef.current) return;
-      setLine({ text, translation: translation || undefined, label: `触摸 · ${avatarTouchZoneLabel(hit.zone)}`, kind: 'touch' });
+      setPortraitPerformance(reaction.performance || buildImmediateTouchPerformance(hit.zone));
+      setLine({ text, translation: translation || undefined, label: `触摸 · ${avatarTouchZoneLabel(hit.zone)}`, kind: 'touch', touchNonce: hit.nonce });
       setPerformance(applyAvatarTouchForce(
         keepBuiltinSullyHeadClose(reaction.performance || buildImmediateTouchPerformance(hit.zone)),
         hit,
@@ -1925,7 +2023,6 @@ const CompanionHome: React.FC = () => {
   };
   const thinking = motionState === 'thinking';
   const displayLineText = normalizeCompanionDialogue(line?.text || '', character?.name || '');
-  const typed = useTypewriter(displayLineText);
   const independentChrome = frameStyle === 'otome' || frameStyle === 'cat' || frameStyle === 'magazine' || frameStyle === 'archive' || frameStyle === 'idol';
   const dialogVisible = (independentChrome
     ? line?.kind === 'touch' || (thinking && Boolean(lastHit))
@@ -1952,7 +2049,7 @@ const CompanionHome: React.FC = () => {
   const activeCompanionFraming = editing ? compositionFramingDraft : (companionFraming || defaultCompanionFraming);
   const activeCompanionCrop = editing ? cropDraft : (companionCrop || DEFAULT_STAGE_CROP);
   const cropAdjusted = !cropIsDefault(activeCompanionCrop);
-  const framingScaleMin = character.videoAvatar?.format === 'live2d' ? 0.55 : 0.5;
+  const framingScaleMin = character.videoAvatar?.format === 'live2d' ? 0.55 : 0.1;
   const framingScaleMax = character.videoAvatar?.format === 'live2d' ? 6 : 4;
   const framingOffsetXMax = character.videoAvatar?.format === 'live2d' ? 1.4 : 0.9;
   const framingOffsetYMax = character.videoAvatar?.format === 'live2d' ? 3.2 : 0.9;
@@ -1995,17 +2092,59 @@ const CompanionHome: React.FC = () => {
     setAppStarOpen(false);
     openApp(id);
   };
+  const appearance = shortcut('companion-rail-appearance', AppID.Appearance);
+  const shortcutBadge = (item: HomeShortcut) => item.id === AppID.Chat && hasUnread &&
+    <i className="absolute right-1 top-1 z-20 h-1.5 w-1.5 rounded-full bg-[#ff5d9e] ring-2 ring-[#1a1028]" aria-label="有未读消息" />;
+  // Each frame has its own set of app buttons alongside fixed stage controls.
+  const frameShortcut: FrameShortcut = (area, action, label, icon, detail) => {
+    if (typeof action === 'function') return {props: {type: 'button', onClick: action}, label, icon, detail};
+    const item = shortcut(`companion-${frameStyle}-${area}-${action}`, action);
+    return {
+      props: item.props,
+      label: item.replaced ? item.app.name : label,
+      icon: <>{item.replaced ? item.icon : icon}{shortcutBadge(item)}</>,
+      detail: item.replaced ? item.app.icon.toUpperCase() : detail,
+    };
+  };
+  const railContents = (item: HomeShortcut, Icon: typeof Icons.Call, label: string) => <>
+    {shortcutBadge(item)}
+    <span className="companion-rail-shape relative flex h-10 w-10 rotate-45 items-center justify-center rounded-[0.72rem] border bg-[#171023]/64 sm:h-12 sm:w-12" style={{ borderColor: `${uiTint}88` }}>
+      <span className="companion-rail-shape-inner absolute inset-[3px] rounded-[0.55rem] border" style={{ borderColor: `${uiTint}2f` }} />
+      {item.replaced
+        ? <span className="companion-rail-icon relative -rotate-45 text-[17px] text-white/95 sm:text-[20px]">{item.icon}</span>
+        : <Icon className="companion-rail-icon relative h-[17px] w-[17px] -rotate-45 text-white/95 sm:h-5 sm:w-5" />}
+    </span>
+    <span className="max-w-[3.5rem] truncate text-[8px] tracking-[0.08em] text-white/90 sm:text-[9px]">{item.replaced ? item.app.name : label}</span>
+  </>;
+  const dockButton = ({id, icon: Icon, label}: {id: AppID; icon: typeof Icons.Chat; label: string}) => {
+    const item = shortcut('companion-dock-' + id, id, launchCompanionApp);
+    return (
+      <button key={id} {...item.props} className="companion-dock-item relative flex h-full min-w-0 flex-col items-center justify-center gap-1 text-white/90 active:scale-[.97]">
+        {shortcutBadge(item)}
+        <span className="companion-dock-shape flex h-10 w-10 rotate-45 items-center justify-center rounded-[0.7rem] border bg-black/15 sm:h-12 sm:w-12" style={{ borderColor: `${uiTint}72` }}>
+          {item.replaced
+            ? <span className="companion-dock-icon -rotate-45 text-[20px] sm:text-[24px]">{item.icon}</span>
+            : <Icon className="companion-dock-icon h-5 w-5 -rotate-45 sm:h-6 sm:w-6" />}
+        </span>
+        <span className="max-w-full truncate text-[9px] tracking-[0.12em] sm:text-[10px]">{item.replaced ? item.app.name : label}</span>
+      </button>
+    );
+  };
 
+  const overlayOpen = editing || touchSettingsOpen || appStarOpen || wardrobeOpen || scheduleViewerOpen;
   return (
-    <div className="relative h-full w-full overflow-hidden select-none" data-companion-frame={frameStyle} data-companion-layout="stage" data-wardrobe-hint-active={wardrobeDiscoveryActive ? 'true' : 'false'}>
+    <div className="relative h-full w-full overflow-hidden select-none" data-companion-frame={frameStyle} data-companion-layout="stage" data-wardrobe-hint-active={wardrobeDiscoveryActive ? 'true' : 'false'}
+      data-home-overlay-open={overlayOpen ? '' : undefined} data-home-gesture={overlayOpen ? '' : undefined}>
       <style>{`
+        [data-companion-frame] [data-home-shortcut] {position:relative; min-width:0}
+        [data-companion-frame] [data-home-shortcut] :is(strong,small) {max-width:100%; overflow:hidden; white-space:nowrap; text-overflow:ellipsis}
         @keyframes companion-ripple {
           from { opacity:.8; transform:translate(-50%,-50%) scale(.25); }
           to { opacity:0; transform:translate(-50%,-50%) scale(2.8); }
         }
         @keyframes companion-dialog-in {
-          from { opacity:0; transform:translateY(10px); }
-          to { opacity:1; transform:translateY(0); }
+          from { opacity:0; }
+          to { opacity:1; }
         }
         @keyframes companion-cursor { 0%,100% { opacity:.85; } 50% { opacity:.1; } }
         @keyframes companion-thinking-dot {
@@ -2347,11 +2486,11 @@ const CompanionHome: React.FC = () => {
 
       {/* ── 角色全出血舞台 ── */}
       <div className="absolute inset-0">
-        {staticCompanionActive ? (
+        {covered ? null : staticCompanionActive ? (
           <StaticCompanionPortrait
             value={staticPortraitValue}
             characterName={character.name}
-            spriteConfig={character.spriteConfig}
+            spriteConfig={editing ? portraitConfigDraft : companionPortraitConfig(character)}
             touchEnabled={!editing && !touchSettingsOpen && !wardrobeOpen}
             onAvatarTouch={hit => { void respondToTouch(hit); }}
           />
@@ -2396,23 +2535,23 @@ const CompanionHome: React.FC = () => {
             lightSurface={frameStyle === 'otome' || frameStyle === 'magazine' || frameStyle === 'archive'}
           />
         )}
-        {ripple && !editing && (
+        {touchBanner && !editing && (
           <span
-            key={ripple.nonce}
+            key={`ripple-${touchBanner.nonce}`}
             className="pointer-events-none absolute z-40 h-12 w-12 rounded-full border border-white/75"
             style={{
-              left: `${ripple.x * 100}%`,
-              top: `${ripple.y * 100}%`,
-              width: `${38 + ripple.force * 18}px`,
-              height: `${38 + ripple.force * 18}px`,
-              boxShadow: `0 0 ${10 + ripple.force * 22}px ${uiTint}`,
-              animation: `companion-ripple ${580 + ripple.force * 260}ms ease-out forwards`,
+              left: `${touchBanner.x * 100}%`,
+              top: `${touchBanner.y * 100}%`,
+              width: `${38 + touchBanner.force * 18}px`,
+              height: `${38 + touchBanner.force * 18}px`,
+              boxShadow: `0 0 ${10 + touchBanner.force * 22}px ${uiTint}`,
+              animation: `companion-ripple ${580 + touchBanner.force * 260}ms ease-out forwards`,
             }}
           />
         )}
         {touchBanner && !editing && (
           <div
-            key={touchBanner.nonce}
+            key={`banner-${touchBanner.nonce}`}
             className="pointer-events-none absolute z-50 whitespace-nowrap rounded-full border border-white/40 bg-[#120d25]/88 px-3 py-1.5 text-[11px] font-medium tracking-wide text-white shadow-2xl"
             style={{
               left: `${touchBanner.x * 100}%`,
@@ -2449,6 +2588,7 @@ const CompanionHome: React.FC = () => {
 
       {!editing && frameStyle === 'otome' && !touchSettingsOpen && !appStarOpen && (
         <OtomeCompanionChrome
+          shortcut={frameShortcut}
           character={character}
           currentScheduleSlot={currentScheduleSlot}
           dayProgress={todayEventProgress}
@@ -2463,6 +2603,7 @@ const CompanionHome: React.FC = () => {
 
       {!editing && frameStyle === 'cat' && !touchSettingsOpen && !appStarOpen && (
         <CatCompanionChrome
+          shortcut={frameShortcut}
           character={character}
           currentScheduleSlot={currentScheduleSlot}
           dayProgress={todayEventProgress}
@@ -2477,6 +2618,7 @@ const CompanionHome: React.FC = () => {
 
       {!editing && frameStyle === 'magazine' && !touchSettingsOpen && !appStarOpen && (
         <MagazineCompanionChrome
+          shortcut={frameShortcut}
           character={character}
           currentScheduleSlot={currentScheduleSlot}
           openApp={openApp}
@@ -2489,6 +2631,7 @@ const CompanionHome: React.FC = () => {
 
       {!editing && frameStyle === 'archive' && !touchSettingsOpen && !appStarOpen && (
         <CardbookCompanionChrome
+          shortcut={frameShortcut}
           character={character}
           currentScheduleSlot={currentScheduleSlot}
           dayProgress={todayEventProgress}
@@ -2502,6 +2645,7 @@ const CompanionHome: React.FC = () => {
 
       {!editing && frameStyle === 'idol' && !touchSettingsOpen && !appStarOpen && (
         <IdolCompanionChrome
+          shortcut={frameShortcut}
           character={character}
           currentScheduleSlot={currentScheduleSlot}
           dayProgress={todayEventProgress}
@@ -2546,7 +2690,11 @@ const CompanionHome: React.FC = () => {
 
       {wardrobeLive2DSettings && (
         <Live2DActionSettings
-          config={wardrobeLive2DSettings}
+          key={character.id + ':' + wardrobeLive2DSettings.assetId}
+          characterId={character.id}
+          apiConfig={apiConfig}
+          onSaveAction={action => saveLive2DAction(character.id, wardrobeLive2DSettings.assetId, action)}
+          config={listCompanionModelOutfits(character).find((model): model is Live2DAvatarConfig => model.assetId === wardrobeLive2DSettings.assetId && model.format === 'live2d') ?? wardrobeLive2DSettings}
           characterName={character.name}
           accentColor={uiTint}
           setupMode="import"
@@ -2652,15 +2800,11 @@ const CompanionHome: React.FC = () => {
           </button>
 
           <button
-            onClick={() => openApp(AppID.Appearance)}
+            {...appearance.props}
             className="companion-rail-button group relative z-10 flex flex-col items-center gap-1 active:scale-[.97]"
             data-testid="companion-appearance-rail-button"
           >
-            <span className="companion-rail-shape relative flex h-10 w-10 rotate-45 items-center justify-center rounded-[0.72rem] border bg-[#171023]/64 sm:h-12 sm:w-12" style={{ borderColor: `${uiTint}88` }}>
-              <span className="companion-rail-shape-inner absolute inset-[3px] rounded-[0.55rem] border" style={{ borderColor: `${uiTint}2f` }} />
-              <Icons.Appearance className="companion-rail-icon relative h-[17px] w-[17px] -rotate-45 text-white/95 sm:h-5 sm:w-5" />
-            </span>
-            <span className="text-[8px] tracking-[0.08em] text-white/90 sm:text-[9px]">外观</span>
+            {railContents(appearance, Icons.Appearance, '外观')}
           </button>
 
           <button onClick={openWardrobe} className="companion-rail-button group relative z-10 flex flex-col items-center gap-1 active:scale-[.97]" data-testid="companion-real-wardrobe-button" data-companion-wardrobe-trigger="true">
@@ -2674,15 +2818,11 @@ const CompanionHome: React.FC = () => {
           {[
             { id: AppID.Call, icon: 'Call' as const, label: '通话' },
             { id: AppID.Character, icon: 'Character' as const, label: '角色' },
-          ].map(item => {
-            const Icon = Icons[item.icon];
+          ].map(({id,icon,label}) => {
+            const item = shortcut('companion-rail-' + id, id);
             return (
-              <button key={item.id} onClick={() => openApp(item.id)} className="companion-rail-button group relative z-10 flex flex-col items-center gap-1 active:scale-[.97]">
-                <span className="companion-rail-shape relative flex h-10 w-10 rotate-45 items-center justify-center rounded-[0.72rem] border bg-[#171023]/64 sm:h-12 sm:w-12" style={{ borderColor: `${uiTint}88` }}>
-                  <span className="companion-rail-shape-inner absolute inset-[3px] rounded-[0.55rem] border" style={{ borderColor: `${uiTint}2f` }} />
-                  <Icon className="companion-rail-icon relative h-[17px] w-[17px] -rotate-45 text-white/95 sm:h-5 sm:w-5" />
-                </span>
-                <span className="text-[8px] tracking-[0.08em] text-white/90 sm:text-[9px]">{item.label}</span>
+              <button key={id} {...item.props} className="companion-rail-button group relative z-10 flex flex-col items-center gap-1 active:scale-[.97]">
+                {railContents(item, Icons[icon], label)}
               </button>
             );
           })}
@@ -2697,7 +2837,7 @@ const CompanionHome: React.FC = () => {
           data-testid="companion-touch-settings"
         >
           <section
-            className="max-h-[88vh] w-full overflow-y-auto rounded-t-[2rem] border-t border-white/20 px-4 pb-5 pt-3 text-white shadow-[0_-24px_60px_rgba(0,0,0,.5)] backdrop-blur-2xl"
+            className="max-h-[88vh] w-full overflow-y-auto rounded-t-[2rem] border-t border-white/20 px-4 pb-5 pt-3 text-white [color-scheme:dark] shadow-[0_-24px_60px_rgba(0,0,0,.5)] backdrop-blur-2xl"
             style={{ background: `linear-gradient(165deg, ${palette.panelTop}f7, ${palette.panelBottom}fc)`, animation: 'companion-drawer-up 260ms ease-out both', paddingBottom: 'max(1.25rem, calc(var(--safe-bottom, 0px) + 1rem))' }}
             onClick={event => event.stopPropagation()}
           >
@@ -2780,7 +2920,7 @@ const CompanionHome: React.FC = () => {
                   onChange={event => selectStartupPreset(event.target.value)}
                   data-testid="companion-startup-preset-select"
                   aria-label="选择开场预设"
-                  className="min-w-0 border border-white/12 bg-[#151021] px-3 py-2 text-[10px] text-white/82 outline-none disabled:opacity-45"
+                  className="min-w-0 border border-white/12 bg-[#151021] px-3 py-2 text-[10px] text-white/82 [color-scheme:dark] [&>option]:bg-[#151021] [&>option]:text-white outline-none disabled:opacity-45"
                 >
                   <option value="">{startupPresets.length ? `选择已保存预设（${startupPresets.length}）` : '还没有开场预设'}</option>
                   {startupPresets.map(preset => <option key={preset.id} value={preset.id}>{preset.name}</option>)}
@@ -2826,7 +2966,7 @@ const CompanionHome: React.FC = () => {
                   setStartupVoiceLanguage(event.target.value);
                   trackEvent('设置桌面陪伴语音语种', { 用途: '开机', 语种: voiceLanguageAnalyticsValue(event.target.value) });
                 }}
-                className="mt-1 w-full border border-white/12 bg-[#151021] px-3 py-2 text-[10px] text-white/82 outline-none disabled:opacity-45"
+                className="mt-1 w-full border border-white/12 bg-[#151021] px-3 py-2 text-[10px] text-white/82 [color-scheme:dark] [&>option]:bg-[#151021] [&>option]:text-white outline-none disabled:opacity-45"
               >
                 {VOICE_LANGUAGE_OPTIONS.map(option => (
                   <option key={option.value} value={option.value}>{option.value ? option.label : '中文原文（不翻译）'}</option>
@@ -2994,7 +3134,7 @@ const CompanionHome: React.FC = () => {
                       value={startupEditorPerformance.emotion}
                       disabled={settingsGenerating}
                       onChange={event => patchStartupPerformance({ emotion: event.target.value as AvatarPerformanceDirection['emotion'] })}
-                      className="mt-1 w-full border border-white/12 bg-[#151021] px-2 py-2 text-[9px] text-white/82 outline-none"
+                      className="mt-1 w-full border border-white/12 bg-[#151021] px-2 py-2 text-[9px] text-white/82 [color-scheme:dark] [&>option]:bg-[#151021] [&>option]:text-white outline-none"
                     >
                       {AVATAR_EMOTIONS.map(emotion => <option key={emotion} value={emotion}>{STARTUP_EMOTION_LABELS[emotion]}</option>)}
                     </select>
@@ -3005,7 +3145,7 @@ const CompanionHome: React.FC = () => {
                       value={startupEditorPerformance.gesture}
                       disabled={settingsGenerating}
                       onChange={event => patchStartupPerformance({ gesture: event.target.value as AvatarPerformanceDirection['gesture'] })}
-                      className="mt-1 w-full border border-white/12 bg-[#151021] px-2 py-2 text-[9px] text-white/82 outline-none"
+                      className="mt-1 w-full border border-white/12 bg-[#151021] px-2 py-2 text-[9px] text-white/82 [color-scheme:dark] [&>option]:bg-[#151021] [&>option]:text-white outline-none"
                     >
                       {AVATAR_GESTURES.map(gesture => <option key={gesture} value={gesture}>{STARTUP_GESTURE_LABELS[gesture]}</option>)}
                     </select>
@@ -3052,7 +3192,7 @@ const CompanionHome: React.FC = () => {
                         modelAction: event.target.value || undefined,
                         modelActions: event.target.value ? [event.target.value] : [],
                       })}
-                      className="mt-1 w-full border border-white/12 bg-[#151021] px-2 py-2 text-[9px] text-white/82 outline-none"
+                      className="mt-1 w-full border border-white/12 bg-[#151021] px-2 py-2 text-[9px] text-white/82 [color-scheme:dark] [&>option]:bg-[#151021] [&>option]:text-white outline-none"
                     >
                       <option value="">不指定</option>
                       {modelActions.map(action => <option key={action.id} value={action.id}>{action.name}</option>)}
@@ -3148,7 +3288,7 @@ const CompanionHome: React.FC = () => {
                 onChange={event => selectTouchPreset(event.target.value)}
                 data-testid="companion-touch-preset-select"
                 aria-label="选择触摸预设"
-                className="min-w-0 border border-white/12 bg-[#151021] px-3 py-2 text-[10px] text-white/82 outline-none disabled:opacity-45"
+                className="min-w-0 border border-white/12 bg-[#151021] px-3 py-2 text-[10px] text-white/82 [color-scheme:dark] [&>option]:bg-[#151021] [&>option]:text-white outline-none disabled:opacity-45"
               >
                 <option value="">{touchPresets.length ? `选择已保存预设（${touchPresets.length}）` : '还没有触摸预设'}</option>
                 {touchPresets.map(preset => <option key={preset.id} value={preset.id}>{preset.name}</option>)}
@@ -3205,7 +3345,7 @@ const CompanionHome: React.FC = () => {
                 setTouchVoiceLanguage(event.target.value);
                 trackEvent('设置桌面陪伴语音语种', { 用途: '触摸', 语种: voiceLanguageAnalyticsValue(event.target.value) });
               }}
-              className="mt-1 w-full border border-white/12 bg-[#151021] px-3 py-2 text-[10px] text-white/82 outline-none disabled:opacity-45"
+              className="mt-1 w-full border border-white/12 bg-[#151021] px-3 py-2 text-[10px] text-white/82 [color-scheme:dark] [&>option]:bg-[#151021] [&>option]:text-white outline-none disabled:opacity-45"
             >
               {VOICE_LANGUAGE_OPTIONS.map(option => (
                 <option key={option.value} value={option.value}>{option.value ? option.label : '中文原文（不翻译）'}</option>
@@ -3296,7 +3436,7 @@ const CompanionHome: React.FC = () => {
       {dialogVisible && (
         <div
           className="companion-dialogue-shell absolute inset-x-4 z-40"
-          style={{ bottom: 'max(6.5rem, calc(var(--safe-bottom, 0px) + 6.3rem))', animation: 'companion-dialog-in 280ms ease-out both' }}
+          style={{ bottom: 'max(6.5rem, calc(var(--safe-bottom, 0px) + 6.3rem))', animation: 'companion-dialog-in 160ms ease-out' }}
           data-testid="companion-dialogue"
         >
           <div className="relative isolate overflow-visible px-4 pb-3 pt-4 text-white" data-testid="companion-dialogue-surface">
@@ -3334,30 +3474,16 @@ const CompanionHome: React.FC = () => {
                 ))}
               </div>
             ) : (
-              <>
-                <div className="min-h-[2.5rem] whitespace-pre-line text-[13px] font-medium leading-[1.72] text-white/90">
-                  {typed.shown}
-                  {!typed.done && (
-                    <span className="ml-0.5 inline-block h-[1em] w-[2px] translate-y-[2px]" style={{ background: uiTint, animation: 'companion-cursor 800ms step-end infinite' }} />
-                  )}
-                </div>
-                {typed.done && line?.translation && line.translation !== displayLineText && (
-                  <div className="mt-1.5 whitespace-pre-line border-t border-white/8 pt-1.5 text-[10px] leading-relaxed text-white/48" data-testid="companion-dialogue-translation">
-                    {line.translation}
-                  </div>
-                )}
-              </>
-            )}
-
-            {line?.kind === 'touch' && lastHit && !thinking && typed.done && (
-              <button
-                onClick={() => respondToTouch({ ...lastHit, nonce: Date.now() + Math.random() }, true)}
-                className="mt-1.5 inline-flex items-center gap-1 text-[9px] font-medium active:scale-95"
-                style={{ color: uiTint }}
-                data-testid="companion-next-cached-reaction"
-              >
-                <ArrowClockwise size={11} /> 换一句 · 本地轮播
-              </button>
+              <CompanionDialogueContent
+                key={line?.touchNonce ?? displayLineText}
+                text={displayLineText}
+                translation={line?.translation}
+                uiTint={uiTint}
+                pending={line?.touchNonce !== lastHit?.nonce}
+                onNext={line?.kind === 'touch' && lastHit && !thinking
+                  ? () => respondToTouch({ ...lastHit, nonce: Date.now() + Math.random() }, true)
+                  : undefined}
+              />
             )}
           </div>
         </div>
@@ -3423,6 +3549,7 @@ const CompanionHome: React.FC = () => {
 
       {!editing && !independentChrome && !touchSettingsOpen && (
         <nav
+          data-pet-ledge=""
           className="companion-bottom-dock absolute inset-x-3 z-40 h-[5.65rem] overflow-visible"
           style={{ bottom: 'max(0.5rem, calc(var(--safe-bottom, 0px) + 0.35rem))' }}
           aria-label="陪伴桌面导航"
@@ -3445,14 +3572,7 @@ const CompanionHome: React.FC = () => {
             {[
               { id: AppID.Chat, icon: Icons.Chat, label: '聊天' },
               { id: AppID.Schedule, icon: Icons.Schedule, label: '日程' },
-            ].map(item => (
-              <button key={item.id} onClick={() => launchCompanionApp(item.id)} className="companion-dock-item flex h-full flex-col items-center justify-center gap-1 text-white/90 active:scale-[.97]">
-                <span className="companion-dock-shape flex h-10 w-10 rotate-45 items-center justify-center rounded-[0.7rem] border bg-black/15 sm:h-12 sm:w-12" style={{ borderColor: `${uiTint}72` }}>
-                  <item.icon className="companion-dock-icon h-5 w-5 -rotate-45 sm:h-6 sm:w-6" />
-                </span>
-                <span className="text-[9px] tracking-[0.12em] sm:text-[10px]">{item.label}</span>
-              </button>
-            ))}
+            ].map(dockButton)}
             <button
               onClick={() => setAppStarOpen(open => !open)}
               className="companion-dock-primary group relative flex h-full flex-col items-center justify-center gap-0.5 text-white"
@@ -3463,17 +3583,8 @@ const CompanionHome: React.FC = () => {
               <span className="companion-dock-primary-frame relative flex h-14 w-14 shrink-0 items-center justify-center rounded-full border sm:h-[4.25rem] sm:w-[4.25rem]" style={{ borderColor: `${uiTint}c4`, background: `${palette.panelBottom}f5` }}>
                 <span className="companion-dock-primary-outline absolute inset-[5px] rounded-full border" style={{ borderColor: `${uiTint}60` }} />
                 <span className="companion-dock-primary-core relative flex h-10 w-10 items-center justify-center rounded-full border sm:h-12 sm:w-12" style={{ borderColor: `${uiTint}df`, background: `${uiTint}36` }}>
-                  {frameStyle === 'magazine' ? (
-                    <span className="companion-dock-primary-glyph flex flex-col items-center font-black leading-none">
-                      <span className="text-[13px] tracking-[-0.08em]">ALL</span>
-                      <span className="mt-0.5 text-[5px] tracking-[0.18em]">INDEX</span>
-                    </span>
-                  ) : frameStyle === 'archive' ? (
-                    <span className="companion-dock-primary-glyph font-serif text-[21px] leading-none">集</span>
-                  ) : (
-                    <Sparkle className="companion-dock-primary-glyph relative" size={23} weight="fill" />
-                  )}
-                  <span className="companion-dock-primary-mark absolute right-0.5 top-0.5 text-[6px] text-white/90">{frameStyle === 'idol' ? 'LIVE' : '✦'}</span>
+                  <Sparkle className="companion-dock-primary-glyph relative" size={23} weight="fill" />
+                  <span className="companion-dock-primary-mark absolute right-0.5 top-0.5 text-[6px] text-white/90">✦</span>
                 </span>
               </span>
               <span className="companion-dock-primary-label text-[9px] font-semibold tracking-[0.18em] sm:text-[10px]" style={{ color: uiTint }}>功能</span>
@@ -3481,14 +3592,7 @@ const CompanionHome: React.FC = () => {
             {[
               { id: AppID.VRWorld, icon: Icons.VRWorld, label: '彼方' },
               { id: AppID.Settings, icon: Icons.Settings, label: '设置' },
-            ].map(item => (
-              <button key={item.id} onClick={() => launchCompanionApp(item.id)} className="companion-dock-item flex h-full flex-col items-center justify-center gap-1 text-white/90 active:scale-[.97]">
-                <span className="companion-dock-shape flex h-10 w-10 rotate-45 items-center justify-center rounded-[0.7rem] border bg-black/15 sm:h-12 sm:w-12" style={{ borderColor: `${uiTint}72` }}>
-                  <item.icon className="companion-dock-icon h-5 w-5 -rotate-45 sm:h-6 sm:w-6" />
-                </span>
-                <span className="text-[9px] tracking-[0.12em] sm:text-[10px]">{item.label}</span>
-              </button>
-            ))}
+            ].map(dockButton)}
           </div>
         </nav>
       )}
@@ -3555,7 +3659,17 @@ const CompanionHome: React.FC = () => {
 
               {editingPanel === 'character' && (
                 <div className="mt-3" data-testid="companion-character-crop-editor">
-                  {!character.videoAvatar ? (
+                  {staticCompanionActive ? (
+                    <div className="space-y-4 rounded-2xl border border-white/15 p-4" data-testid="companion-portrait-composition">
+                      <p className="text-xs text-white/70">{activeCompanionSource === 'upload' ? '图片 / GIF' : '见面立绘'}的位置独立保存，不影响其他模式。</p>
+                      {([['scale', '大小', .25, 3, .01], ['x', '左右位置', -100, 100, 1], ['y', '上下位置', -100, 100, 1]] as const).map(([key, label, min, max, step]) => (
+                        <label key={key} className="block text-xs text-white/70">{label} · {portraitConfigDraft[key].toFixed(key === 'scale' ? 2 : 0)}
+                          <input aria-label={label} className="mt-2 block w-full" type="range" min={min} max={max} step={step} value={portraitConfigDraft[key]} onChange={event => setPortraitConfigDraft(current => ({ ...current, [key]: Number(event.target.value) }))} />
+                        </label>
+                      ))}
+                      <button className="rounded-xl border border-white/20 px-3 py-2 text-xs" onClick={() => setPortraitConfigDraft({ scale: 1, x: 0, y: 0 })}>重置当前模式位置</button>
+                    </div>
+                  ) : !character.videoAvatar ? (
                     <div className="rounded-2xl border border-dashed border-white/15 px-4 py-5 text-center">
                       <div className="text-[11px] text-white/70">还没有可裁剪的视频角色</div>
                       <button onClick={() => openApp(AppID.Call)} className="mt-2 rounded-full border border-white/15 px-3 py-1.5 text-[10px] text-white/55">去导入 VRM / Live2D</button>
@@ -3794,6 +3908,19 @@ const CompanionHome: React.FC = () => {
                       </button>
                     )}
                   </div>
+                  <div className="mt-4 border-t border-white/10 pt-3">
+                    <label className="flex items-center justify-between gap-3 text-xs text-white/80">
+                      自定义主题色
+                      <input type="color" aria-label="自定义主题色" value={uiTint} disabled={!character}
+                        onChange={event => { if (character) updateCharacter(character.id, { companionThemeColor: event.target.value }); }}
+                        className="h-9 w-12 cursor-pointer rounded border border-white/20 bg-transparent" />
+                    </label>
+                    <div className="mt-2 flex items-center justify-between gap-2 text-[10px] text-white/50">
+                      <span>{character?.companionThemeColor ? '已使用自选颜色 · 仅对当前角色生效' : '自动取色 · 跟随角色与场景'}</span>
+                      {character?.companionThemeColor && <button type="button" className="shrink-0 rounded-lg border border-white/20 px-2 py-1.5 text-white/80"
+                        onClick={() => updateCharacter(character.id, { companionThemeColor: undefined })}>恢复自动</button>}
+                    </div>
+                  </div>
                   <div className="mt-4 border-t border-white/10 pt-3" data-testid="companion-frame-style-picker">
                     <div className="text-[9px] tracking-[0.2em] text-white/40">舞台视觉语言</div>
                     <div className="mt-2 divide-y divide-white/8 border-y border-white/8">
@@ -3843,6 +3970,7 @@ const CompanionHome: React.FC = () => {
         </>
       )}
       </div>
+      {confirmDialog}
     </div>
   );
 };

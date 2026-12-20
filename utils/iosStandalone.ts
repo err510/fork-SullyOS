@@ -1,25 +1,19 @@
+import { Capacitor } from '@capacitor/core';
+import { IS_IOS_PACKAGE } from './iosPackage';
+
 let hasInstalledIOSStandaloneWorkaround = false;
 let stableStandaloneHeight = 0;
-// 这台设备要不要做键盘避让（iOS 全屏 PWA / 安卓浏览器）。装载时定下，
-// setViewportVars 靠它决定要不要碰 body 上的键盘态标记——普通桌面浏览器一律不碰。
-let keyboardFixesEnabled = false;
+// 仅在移动端装载。由同一次视口测量同步键盘态标记和外层滚动拦截。
+let syncKeyboardMode: ((open: boolean) => void) | undefined;
+let nativeAndroidDvh = false;
 // 安全区只在旋转 / 窗口尺寸变化时才变，缓存探测结果，避免 visualViewport 滚动、聚焦时反复同步重排。
 // 上下各自独立缓存：某边读到非 0 才锁定；iOS 启动早期某边可能瞬时为 0，此时该边不锁、下次继续探测，
 // 避免「一边真值、一边瞬时 0」被整体锁死（否则 home 条避让会失效，直到旋转/尺寸变化才恢复）。
 let cachedTopInset: number | null = null;
 let cachedBottomInset: number | null = null;
+let androidInsetProbe: HTMLDivElement | undefined;
 
-// 用一个隐藏探针同时读取上下安全区：单次插入 + 单次 getComputedStyle（一次 reflow）。
-// env() 在本项目 iOS 全屏 PWA 下偶发返回 0，故需 JS 探测兜底。
-export const readSafeAreaInsets = (): { top: number; bottom: number } => {
-    if (typeof document === 'undefined' || !document.body) {
-        return { top: cachedTopInset ?? 0, bottom: cachedBottomInset ?? 0 };
-    }
-    // 两边都已锁定有效值，直接用缓存，不再插探针重排。
-    if (cachedTopInset !== null && cachedBottomInset !== null) {
-        return { top: cachedTopInset, bottom: cachedBottomInset };
-    }
-
+function createInsetProbe(android: boolean) {
     const probe = document.createElement('div');
     probe.style.position = 'fixed';
     probe.style.visibility = 'hidden';
@@ -27,17 +21,48 @@ export const readSafeAreaInsets = (): { top: number; bottom: number } => {
     probe.style.opacity = '0';
     probe.style.paddingTop = 'env(safe-area-inset-top)';
     probe.style.paddingBottom = 'env(safe-area-inset-bottom)';
+    if (android) {
+        // 悬浮球在键盘动画的每次 resize 都要读安全区。复用同一个探针，
+        // 让 env() 跟随系统栏变化，不在读布局前反复插拔 body 子节点。
+        probe.setAttribute('aria-hidden', 'true');
+        Object.assign(probe.style, { top: '0', left: '0', width: '0', height: '0', overflow: 'hidden', contain: 'strict' });
+        androidInsetProbe = probe;
+    }
     document.body.appendChild(probe);
+    return probe;
+}
 
+// 用一个隐藏探针同时读取上下安全区：单次插入 + 单次 getComputedStyle（一次 reflow）。
+// env() 在本项目 iOS 全屏 PWA 下偶发返回 0，故需 JS 探测兜底。
+export const readSafeAreaInsets = (): { top: number; bottom: number } => {
+    if (typeof document === 'undefined' || !document.body) {
+        return { top: cachedTopInset ?? 0, bottom: cachedBottomInset ?? 0 };
+    }
+    const containedStatusBar = document.documentElement.hasAttribute('data-ios-status-bar-contained');
+    // contain starts with cover's old nonzero env values until WebKit relayouts.
+    // Only its settled 0/0 pair is cacheable; ordinary cover keeps the existing rule.
+    if (cachedTopInset !== null && cachedBottomInset !== null &&
+        (!containedStatusBar || (cachedTopInset === 0 && cachedBottomInset === 0))) {
+        return { top: cachedTopInset, bottom: cachedBottomInset };
+    }
+
+    const android = isAndroidDevice();
+    const probe = android && androidInsetProbe?.isConnected ? androidInsetProbe : createInsetProbe(android);
     const computed = window.getComputedStyle(probe);
     const top = Math.round(parseFloat(computed.paddingTop) || 0);
     const bottom = Math.round(parseFloat(computed.paddingBottom) || 0);
 
-    document.body.removeChild(probe);
+    if (!android) document.body.removeChild(probe);
 
-    // 各边只在读到非 0 时锁定；仍为 0 的边保持未缓存，下次事件继续探测，读到真值再锁。
-    if (cachedTopInset === null && top > 0) cachedTopInset = top;
-    if (cachedBottomInset === null && bottom > 0) cachedBottomInset = bottom;
+    // 安卓的 0 是有效边距。窗口尺寸或方向变化时仍由 handleSafeAreaChange
+    // 使缓存失效。iOS cover 的 0 仍可能是启动瞬态，保留逐边重试。
+    if (android || containedStatusBar) {
+        cachedTopInset = top;
+        cachedBottomInset = bottom;
+    } else {
+        if (cachedTopInset === null && top > 0) cachedTopInset = top;
+        if (cachedBottomInset === null && bottom > 0) cachedBottomInset = bottom;
+    }
 
     return { top: cachedTopInset ?? top, bottom: cachedBottomInset ?? bottom };
 };
@@ -53,7 +78,9 @@ export const isStandaloneDisplayMode = (): boolean => {
     return window.matchMedia?.('(display-mode: standalone)').matches || !!(window.navigator as Navigator & { standalone?: boolean }).standalone;
 };
 
-export const isIOSStandaloneWebApp = (): boolean => isIOSDevice() && isStandaloneDisplayMode();
+// iOS 安装包也走这条：它和全屏 PWA 一样常驻系统状态栏、没有地址栏，键盘弹出时网页窗口整体缩短
+// （Keyboard.resize = native）。WKWebView 不报 display-mode: standalone，所以单独认构建。见 docs/ios-package.md。
+export const isIOSStandaloneWebApp = (): boolean => IS_IOS_PACKAGE || (isIOSDevice() && isStandaloneDisplayMode());
 
 // 安卓机（Chrome / Edge 等）。安卓普通浏览器弹软键盘时经常不按 interactive-widget=resizes-content
 // 回流，而是缩小可视区、把整页往上顶（顶栏被切、退出重进才恢复）。需要和 iOS 全屏 PWA 一样，
@@ -93,16 +120,35 @@ const isTextEntryElement = (target: EventTarget | null): target is HTMLElement =
     return ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName);
 };
 
+// Android 上窗口仍有正常高度，但切换前后台或软键盘动画期间可视区可能只报几十像素。
+// 真正缩小的分屏窗口仍按窗口尺寸布局。
+const transientAndroidViewport = () => isAndroidDevice() && window.innerHeight > 150
+    && (window.visualViewport?.height ?? window.innerHeight) <= 150;
+
+const setRootLength = (key: string, value: string) => {
+    const style = document.documentElement.style;
+    if (style.getPropertyValue(key) !== value) style.setProperty(key, value);
+};
+
 const setViewportVars = () => {
     if (typeof document === 'undefined') return;
     const shouldStabilizeHeight = isIOSStandaloneWebApp();
     const innerHeight = Math.round(window.innerHeight);
-    const viewportHeight = Math.round(window.visualViewport?.height || innerHeight);
-    const viewportOffsetTop = Math.round(window.visualViewport?.offsetTop || 0);
+    const invalidViewport = transientAndroidViewport();
+    const viewportHeight = invalidViewport ? innerHeight : Math.round(window.visualViewport?.height || innerHeight);
+    const viewportOffsetTop = invalidViewport ? 0 : Math.round(window.visualViewport?.offsetTop || 0);
+    const containedStatusBar = document.documentElement.hasAttribute('data-ios-status-bar-contained');
+    // iOS can settle viewport-fit with only a visualViewport resize, not window.resize.
+    // Discard cover's cached 62/34px insets before measuring the contained viewport.
+    if (containedStatusBar && stableStandaloneHeight && viewportHeight > 150 &&
+        viewportHeight !== stableStandaloneHeight && Math.abs(stableStandaloneHeight - viewportHeight) < 100) {
+        cachedTopInset = null;
+        cachedBottomInset = null;
+    }
     // 单次探针读取上下安全区。顶部 env 偶发返回 0，探测不到时退回 44px（约状态栏/刘海高度），避免顶栏内容怼进刘海。
     const safeInsets = shouldStabilizeHeight ? readSafeAreaInsets() : { top: 0, bottom: 0 };
     const bottomSafeInset = safeInsets.bottom;
-    const topSafeInset = shouldStabilizeHeight ? (safeInsets.top > 0 ? safeInsets.top : 44) : 0;
+    const topSafeInset = shouldStabilizeHeight ? (safeInsets.top > 0 ? safeInsets.top : containedStatusBar ? 0 : 44) : 0;
 
     let fullAppHeight: number;
     let keyboardInset: number;
@@ -110,7 +156,10 @@ const setViewportVars = () => {
 
     if (shouldStabilizeHeight) {
         // 全屏 PWA 没有地址栏，可视高度只在软键盘弹出时变矮。基线取「见过的最大可视高度」。
-        if (!stableStandaloneHeight || viewportHeight > stableStandaloneHeight) {
+        // Changing viewport-fit settles asynchronously on the phone (874 → 812).
+        // A small non-keyboard shrink must replace the old cover baseline too.
+        if (!stableStandaloneHeight || viewportHeight > stableStandaloneHeight ||
+            (containedStatusBar && viewportHeight > 150 && stableStandaloneHeight - viewportHeight < 100)) {
             stableStandaloneHeight = viewportHeight;
         }
         // 键盘态判据用「可视高度变矮」而非 obscuredHeight：iOS 26 起 standalone 会把 layout viewport 也一起缩，
@@ -131,7 +180,9 @@ const setViewportVars = () => {
         // obscuredHeight = 被软键盘盖住的高度。安卓浏览器若按 resizes-content 回流，
         // innerHeight 会跟着缩，obscuredHeight ≈ 0（走无键盘分支，布局自行回流，什么都不用做）；
         // 若不回流而是缩小可视区/顶起整页，obscuredHeight > 120，进入键盘分支统一避让。
-        const obscuredHeight = Math.max(0, innerHeight - viewportHeight - viewportOffsetTop);
+        // offsetTop is browser panning, not usable height. Subtracting it can
+        // hide the entire keyboard delta when the browser pans to the input.
+        const obscuredHeight = Math.max(0, innerHeight - viewportHeight);
         keyboardOpen = obscuredHeight > 120;
         // 键盘避让统一用「app 高度跟随可视区」，不再靠 keyboard-inset 让各 App 自己叠 padding。
         keyboardInset = 0;
@@ -152,15 +203,25 @@ const setViewportVars = () => {
     // （接了外接键盘、输入法异常），焦点照样进得来，但可视区纹丝不动，此时挂标记就会把
     // 输入条整条推出屏幕、home 条骑到输入框上。顺带这样也不再依赖 focusout 来摘标记——
     // 聚焦中的输入框被直接卸载（退出聊天页）时 WebKit 不派发 focusout，标记会永久卡住。
-    if (keyboardFixesEnabled) {
-        document.body.classList.toggle('ios-keyboard-open', keyboardOpen);
-    }
+    syncKeyboardMode?.(keyboardOpen);
 
-    document.documentElement.style.setProperty('--app-height', `${fullAppHeight}px`);
-    document.documentElement.style.setProperty('--visual-viewport-height', `${viewportHeight}px`);
-    document.documentElement.style.setProperty('--keyboard-inset', `${keyboardInset}px`);
-    document.documentElement.style.setProperty('--standalone-safe-area-bottom', `${bottomSafeInset}px`);
-    document.documentElement.style.setProperty('--standalone-safe-area-top', `${topSafeInset}px`);
+    // 安卓原生窗口随键盘等量缩放时，用 CSS 直接跟随窗口，避免每帧修改三条全树继承的变量。
+    // 浏览器平移、只缩可视区或高度异常时仍按实际像素避让。
+    const followWindow = nativeAndroidDvh && !invalidViewport && viewportOffsetTop === 0 && viewportHeight === innerHeight;
+    setRootLength('--app-height', followWindow ? '100dvh' : `${fullAppHeight}px`);
+    // 根页面只占可见高度；body 的额外 home 安全区仍可供外壳绘制，但不得撑出根滚动条。
+    // 使用经过脏值保护的高度，不能把动画期 visualViewport 的 80px 直接拿来裁根页面。
+    const visibleAppHeight = shouldStabilizeHeight && !keyboardOpen ? fullAppHeight - bottomSafeInset : fullAppHeight;
+    setRootLength('--app-visible-height', followWindow ? '100dvh' : `${visibleAppHeight}px`);
+    // 弹窗靠它限高。键盘动画期的脏值（几十 px）若原样写进去、之后又漏发 resize，
+    // 弹窗会一直被压成一行，所以与 app 高度共用同一道 150px 护栏，脏值时退回稳定高度。
+    const usableViewportHeight = viewportHeight > 150
+        ? viewportHeight
+        : (shouldStabilizeHeight && stableStandaloneHeight > 150 ? stableStandaloneHeight : innerHeight);
+    setRootLength('--visual-viewport-height', followWindow ? '100dvh' : `${usableViewportHeight}px`);
+    setRootLength('--keyboard-inset', `${keyboardInset}px`);
+    setRootLength('--standalone-safe-area-bottom', `${bottomSafeInset}px`);
+    setRootLength('--standalone-safe-area-top', `${topSafeInset}px`);
 };
 
 export const installIOSStandaloneWorkaround = () => {
@@ -171,14 +232,32 @@ export const installIOSStandaloneWorkaround = () => {
     const useStandaloneFixes = isIOSStandaloneWebApp();
     // iOS 全屏 PWA 与安卓浏览器都需要这套键盘避让：可视区一变矮就挂 keyboard 类 + 锁外层滚动。
     // 安卓 Chrome/Edge 弹键盘时会把整页顶起，同样靠这套压回去。
-    const useKeyboardFixes = useStandaloneFixes || isAndroidDevice();
-    keyboardFixesEnabled = useKeyboardFixes;
+    const ios = isIOSDevice();
+    const android = isAndroidDevice();
+    nativeAndroidDvh = android && !!window.CSS?.supports?.('height', '100dvh')
+        && Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+    const useKeyboardFixes = ios || android;
+    document.documentElement.classList.toggle('sully-ios', ios);
     if (useStandaloneFixes) {
         document.documentElement.classList.add('ios-standalone');
         document.body.classList.add('ios-standalone');
     }
 
+    let viewportRetry: number | undefined;
     const handleViewportChange = () => {
+        // 留住上一个有效布局，避免键盘打开时在整屏和缩小状态间来回跳。
+        // 如果浏览器漏发最后一次 resize，再读一次，仍无效时根页面和装扮弹窗一起回退。
+        if (android && transientAndroidViewport()) {
+            viewportRetry ??= window.setTimeout(() => {
+                viewportRetry = undefined;
+                setViewportVars();
+            }, 180);
+            return;
+        }
+        if (viewportRetry !== undefined) {
+            window.clearTimeout(viewportRetry);
+            viewportRetry = undefined;
+        }
         setViewportVars();
     };
 
@@ -186,15 +265,26 @@ export const installIOSStandaloneWorkaround = () => {
     const handleSafeAreaChange = () => {
         cachedTopInset = null;
         cachedBottomInset = null;
-        setViewportVars();
+        handleViewportChange();
     };
 
     // 聚焦只当「立刻重算一次」的时机，不直接判键盘态：此刻键盘还没弹起来，
     // 要等 visualViewport 真的变矮，setViewportVars 才会挂上标记、同时把高度收到键盘上方。
     const handleFocusIn = (event: FocusEvent) => {
         if (!isTextEntryElement(event.target)) return;
+        // WebKit can sample the page behind the native accessory bar before the viewport resizes.
+        const bar = ios && event.target.closest('.sully-chat-inputbar');
+        const stage = bar && bar.closest('.sully-chat-root');
+        if (bar && stage) {
+            const root = document.documentElement.style;
+            root.setProperty('--ios-inputbar-color', window.getComputedStyle(bar).backgroundColor || 'transparent');
+            root.setProperty('--ios-chat-stage-color', window.getComputedStyle(stage).backgroundColor || 'transparent');
+        }
         setViewportVars();
 
+        // 安卓聊天输入栏随外壳高度一起移动，消息区由 useChatViewportAnchor 保持位置。
+        // 此时强行滚动祖先会和键盘避让争抢位置，也会在动画中途触发同步布局。
+        if (android && event.target.matches('.sully-chat-inputbar .sully-chat-textarea')) return;
         const target = event.target;
         window.requestAnimationFrame(() => {
             window.requestAnimationFrame(() => {
@@ -210,8 +300,9 @@ export const installIOSStandaloneWorkaround = () => {
 
     // 键盘收起由 visualViewport 变化驱动，这里只做一次兜底重算，
     // 防 iOS 偶发漏发 resize 让高度停在键盘态。
-    const handleFocusOut = () => {
-        window.setTimeout(setViewportVars, 180);
+    const handleFocusOut = (event: FocusEvent) => {
+        if (android && !isTextEntryElement(event.target)) return;
+        window.setTimeout(handleViewportChange, 180);
     };
 
     // 键盘弹出时锁死外层滚动：只放行可滚区（消息列表等 .overflow-y-auto）内部滚动，其余 touchmove 一律拦掉。
@@ -219,7 +310,8 @@ export const installIOSStandaloneWorkaround = () => {
     const handleTouchMove = (event: TouchEvent) => {
         if (!document.body.classList.contains('ios-keyboard-open')) return;
         const target = event.target as Element | null;
-        if (target?.closest('.overflow-y-auto')) return;
+        // textarea 有自己的原生滚动与选区手势，不能按外层背景拦截。
+        if (target?.closest('textarea, input, [contenteditable="true"], .overflow-y-auto')) return;
         event.preventDefault();
     };
 
@@ -227,10 +319,25 @@ export const installIOSStandaloneWorkaround = () => {
     window.addEventListener('orientationchange', handleSafeAreaChange);
     window.visualViewport?.addEventListener('resize', handleViewportChange);
     window.visualViewport?.addEventListener('scroll', handleViewportChange);
+    if (android) {
+        window.addEventListener('pageshow', handleViewportChange);
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden) handleViewportChange();
+        });
+    }
     if (useKeyboardFixes) {
         document.addEventListener('focusin', handleFocusIn);
         document.addEventListener('focusout', handleFocusOut);
-        document.addEventListener('touchmove', handleTouchMove, { passive: false });
+        // 安卓无键盘时不让全页滑动等待主线程处理 touchmove。iOS 保留常驻监听。
+        let listening = false;
+        syncKeyboardMode = open => {
+            document.body.classList.toggle('ios-keyboard-open', open);
+            const needed = ios || open;
+            if (needed === listening) return;
+            listening = needed;
+            if (needed) document.addEventListener('touchmove', handleTouchMove, { passive: false });
+            else document.removeEventListener('touchmove', handleTouchMove);
+        };
     }
     setViewportVars();
 
@@ -240,7 +347,9 @@ export const installIOSStandaloneWorkaround = () => {
         const RETRY_DELAYS_MS = [120, 500, 1500, 3000];
         for (const delay of RETRY_DELAYS_MS) {
             window.setTimeout(() => {
-                if (cachedTopInset !== null && cachedBottomInset !== null) return; // 两边都已锁定，无需再试
+                const containedStatusBar = document.documentElement.hasAttribute('data-ios-status-bar-contained');
+                if (cachedTopInset !== null && cachedBottomInset !== null &&
+                    (!containedStatusBar || (cachedTopInset === 0 && cachedBottomInset === 0))) return;
                 setViewportVars();
             }, delay);
         }

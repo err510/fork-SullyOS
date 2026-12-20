@@ -1,5 +1,9 @@
 
 import { CharacterProfile, UserProfile, DailySchedule, ScheduleSlot, Message, Emoji } from '../types';
+import { contractSlotsForDay, overlayContractSlots } from './contractAppointments';
+import { resolveCharTimeZone } from './timezone';
+import { MIN_FIXED_OUTPUT_TOKENS } from './outputLimit';
+import { startContractActivity } from './contractActivity';
 import { ContextBuilder } from './context';
 import { DB } from './db';
 import { safeResponseJson, extractContent, extractJson } from './safeApi';
@@ -9,7 +13,11 @@ import { getScheduleDateKey, getScheduleWallClock } from './scheduleTime';
 import { loadCharacterContextRange } from './chatContextRange';
 import { ChatPrompts } from './chatPrompts';
 import { cleanApiMessages, flattenImageContentParts } from './promptMessageCleanup';
-import { getFlowNarrativeKey, isScheduleFeatureOn } from './scheduleFeature';
+import { getFlowNarrativeKey, isScheduleFeatureOn, UNPLANNED_MIDNIGHT_SLOT } from './scheduleFeature';
+import {buildHomeSchedulePrompt, hasHomeSchedulePositions, parseHomePosition} from './homeSchedule';
+import type { ApiCallMeta } from './apiCallLog';
+import type { LlmApiType } from './llmEndpoint';
+import { getCloudGenJob, subscribeCloudGenJobs } from './cloudGen/registry';
 
 export { getFlowNarrativeKey, isScheduleFeatureOn } from './scheduleFeature';
 
@@ -17,6 +25,7 @@ interface ApiConfig {
     baseUrl: string;
     apiKey: string;
     model: string;
+    apiType?: LlmApiType;
 }
 
 /**
@@ -84,7 +93,7 @@ ${chatHistoryBlock ? `**重要：上面给了你最近和「${user.name}」的�
 
 ### 第一部分：日程表（用于UI卡片展示）
 
-生成 5-7 个时间段，从早到晚。每个时段：
+按角色当地时间，从早晨到晚上安排 5-7 个时间段，再单独加一条从当天 00:00 开始的凌晨安排，按时间先后排列。凌晨可以在睡觉、值夜班、创作或做别的事，依照角色作息和最近的聊天决定。已经确认的零点约定由系统填入。每个时段：
 - startTime: "HH:MM"
 - activity: 活动名（2-6字）
 - description: 一句话描述（可以带动作质感、物件、感官细节）
@@ -116,10 +125,11 @@ ${chatHistoryBlock ? `**重要：上面给了你最近和「${user.name}」的�
 
 ### 第二部分：意识流独白（这是核心）
 
-为三个时间段各写一段角色的**内心独白**：
+为四个时间段各写一段角色的**内心独白**，每段从该时段刚开始的时刻写，较晚的日程只能作为后续打算：
+- **preDawn**：当地 00:00–04:59，与零点安排一致。可以承接聊天中确实发生的昨夜对话；今天稍后的安排仍在将来。
 - **morning**：如果「${user.name}」上午来找角色，角色脑子里在想什么
 - **afternoon**：如果「${user.name}」下午来找角色，角色脑子里在想什么（包含上午发生的事的余韵）
-- **evening**：如果「${user.name}」晚上来找角色，角色脑子里在想什么（一整天的积累）
+- **evening**：如果「${user.name}」晚上来找角色，角色脑子里在想什么（写到傍晚时的积累）
 
 #### 写作要求（极其重要）：
 
@@ -132,16 +142,20 @@ ${chatHistoryBlock ? `**重要：上面给了你最近和「${user.name}」的�
 7. **允许消极情绪**——拖延、无聊、烦躁、不想动、社恐、害怕被打扰，这些都是真实的
 8. **不要用括号、标签、引号包裹**，直接写独白文本
 
+凌晨正在熟睡时，preDawn 可以只留一句朦胧的睡意或自然的梦中感受，也可以只是安稳熟睡。此时无需感知消息、醒来、做噩梦或凑足字数。凌晨醒着则按平常的写法。
+
 #### 示例（宅男画师角色，evening）：
-刚刚拖稿了，好烦啊……下午本来打算把那张人物线稿收掉的，结果刷了俩小时画集就过去了，唉我真的好想在床上一直躺着嘛。晚饭随便煮了包面，吃到一半想起昨天${user.name}说的那句话，有点想笑又有点烦……${user.name}好像找我了，希望不是又要催我画那张图……
+刚刚拖稿了，好烦啊……下午本来打算把那张人物线稿收掉的，结果刷了俩小时画集就过去了，唉我真的好想在床上一直躺着嘛。晚饭要不就煮包面吧，想起昨天${user.name}说的那句话，有点想笑又有点烦……${user.name}好像找我了，希望不是又要催我画那张图……
 
 请以JSON格式输出：
 {
   "slots": [
+    { "startTime": "00:00", "activity": "修线稿", "description": "开着台灯调整几处线条。", "emoji": "🎨" },
     { "startTime": "08:00", "activity": "活动名称", "description": "简短描述", "emoji": "🏃" },
     ...
   ],
   "flowNarrative": {
+    "preDawn": "灯下这条线怎么看都有点歪……要不换支笔，天亮再看看？",
     "morning": "上午的意识流独白...",
     "afternoon": "下午的意识流独白...",
     "evening": "晚上的意识流独白..."
@@ -176,7 +190,7 @@ ${chatHistoryBlock ? `**重要：上面给了你最近和「${user.name}」的�
 
 ### 第一部分：思绪时间线（用于UI卡片展示）
 
-生成 5-7 个时间段，代表角色一天中不同时刻的内心状态。每个时段：
+按角色当地时间，从早晨到晚上安排 5-7 个思绪时段，再单独加一条从当天 00:00 开始的凌晨思绪，按时间先后排列。凌晨的内心状态沿用角色设定和真实对话。已经确认的零点约定由系统填入。每个时段：
 - startTime: "HH:MM"
 - activity: 状态名（2-6字，如"回想昨天的对话""发呆""整理想法""想找你聊天"）
 - description: 一句话描述此刻在想什么
@@ -187,7 +201,8 @@ ${chatHistoryBlock ? `**重要：上面给了你最近和「${user.name}」的�
 
 ### 第二部分：意识流独白（这是核心）
 
-为三个时间段各写一段角色的**内心独白**：
+为四个时间段各写一段角色的**内心独白**，每段从该时段刚开始的时刻写，较晚的日程只能作为后续打算：
+- **preDawn**：当地 00:00–04:59，与零点的思绪相呼应。可以记得昨夜真实的对话，今天稍后的互动还未发生。
 - **morning**：如果「${user.name}」上午来找角色
 - **afternoon**：如果「${user.name}」下午来找角色
 - **evening**：如果「${user.name}」晚上来找角色
@@ -210,10 +225,12 @@ ${chatHistoryBlock ? `**重要：上面给了你最近和「${user.name}」的�
 请以JSON格式输出：
 {
   "slots": [
+    { "startTime": "00:00", "activity": "理清思绪", "description": "琢磨话该怎么说才贴切。", "emoji": "💭" },
     { "startTime": "08:00", "activity": "状态名", "description": "简短描述", "emoji": "💭" },
     ...
   ],
   "flowNarrative": {
+    "preDawn": "有个念头还没找到合适的词，先在心里放一会儿吧。",
     "morning": "上午的意识流独白...",
     "afternoon": "下午的意识流独白...",
     "evening": "晚上的意识流独白..."
@@ -223,31 +240,39 @@ ${chatHistoryBlock ? `**重要：上面给了你最近和「${user.name}」的�
 仅输出JSON，不要其他内容。`;
 }
 
-export async function generateDailyScheduleForChar(
-    char: CharacterProfile,
-    userProfile: UserProfile,
-    apiConfig: ApiConfig,
-    forceRegenerate: boolean = false
-): Promise<DailySchedule | null> {
-    // 总开关关闭时直接短路，避免副 API / 兜底调用
-    if (!isScheduleFeatureOn(char)) return null;
+/** 云端日程落地后通知开着的聊天界面刷新。不复用 SCHEDULE_CHANGE_EVENT：那条会弹「日程改动」提示，是角色改自己日程时用的。 */
+export const SCHEDULE_LANDED_EVENT = 'daily-schedule-landed';
+export interface ScheduleLandedEventDetail { charId: string; schedule: DailySchedule }
 
-    const baseNow = new Date();
+/** 交云端时存进登记表、落地时要用的上下文。 */
+type RequestedAppointment = Pick<ScheduleSlot, 'startTime' | 'activity'>;
+export interface ScheduleCloudContext {
+    fixed?: RequestedAppointment[];
+    /** 请求时角色当地的日历日。 */
+    date: string;
+    /** 手动重新生成 / 换风格：落地时覆盖这一天已有的日程。 */
+    force: boolean;
+    /** 这次 prompt 要求了 homePosition，落地时按那一刻的房间校验。 */
+    homePrompt: boolean;
+}
+
+/** 拼好的一次日程请求。本机直连和交云端用的是同一份。 */
+interface DailyScheduleRequest {
+    fixed?: RequestedAppointment[];
+    date: string;
+    homePrompt: boolean;
+    messages: Array<{ role: string; content: unknown }>;
+    params: { temperature: number; max_tokens: number };
+    meta: ApiCallMeta;
+    snapshotAt: number;
+}
+
+async function buildDailyScheduleRequest(char: CharacterProfile, userProfile: UserProfile): Promise<DailyScheduleRequest> {
+    char = { ...char, memoryPalaceInjection: '', roomPlatesInjection: '' };
+    const snapshotAt = Date.now();
+    const baseNow = new Date(snapshotAt);
     const now = getScheduleWallClock(char, baseNow);
     const today = getScheduleDateKey(char, baseNow);
-
-    // Check if already exists
-    if (!forceRegenerate) {
-        const existing = await getDailyScheduleForChar(char, baseNow);
-        if (existing) return existing;
-    }
-
-    // Preserve cover image from previous schedules
-    let coverImage: string | undefined;
-    try {
-        const prev = await DB.getScheduleCoverImage(char.id);
-        if (prev) coverImage = prev;
-    } catch {}
 
     // ── 上下文范围对齐私聊 ──
     // adaptive/manual、记忆宫殿水位线、用户断点全部复用同一读取器。
@@ -270,87 +295,264 @@ export async function generateDailyScheduleForChar(
     // 含详细记忆，并让关键词世界书使用与私聊相同的消息窗口激活。
     const characterContextInput = { char, user: userProfile, includeDetailedMemories: true, timeOptions: { worldbookMessages: historyMessages } };
 
-
     const chatHistoryBlock = formatChatHistoryForSchedule(historyMessages, char, userProfile, emojis);
 
     const dayOfWeek = ['日', '一', '二', '三', '四', '五', '六'][now.getDay()];
 
     const style = char.scheduleStyle || 'lifestyle';
-    const prompt = style === 'mindful'
+    const {scheduleHomeVisitPrompt}=await import('./homeVisits');
+    const homePrompt = buildHomeSchedulePrompt(char);
+    const visitPrompt=await scheduleHomeVisitPrompt(char);
+    const fixed = contractSlotsForDay(await DB.getContractRecords(char.id), char.id, today, resolveCharTimeZone(char))
+        .map(({ startTime, activity }) => ({ startTime, activity }));
+    const appointmentPrompt = fixed.length
+        ? '\n用户已确认以下固定约定（均为你当地时间）：' + JSON.stringify(fixed) + '。请围绕它们安排其余作息，约定由系统插入，不要在 slots 中重复输出。'
+        : '';
+    const prompt = (style === 'mindful'
         ? buildMindfulPrompt('', char, userProfile, today, dayOfWeek, chatHistoryBlock)
-        : buildLifestylePrompt('', char, userProfile, today, dayOfWeek, chatHistoryBlock);
+        : buildLifestylePrompt('', char, userProfile, today, dayOfWeek, chatHistoryBlock)) + homePrompt + visitPrompt + appointmentPrompt;
 
+    return {
+        date: today,
+        ...(fixed.length ? { fixed } : {}),
+        homePrompt: !!homePrompt,
+        messages: await ContextBuilder.buildCharacterRequest({ ...characterContextInput, scene: 'apps.schedule' }, [{ role: 'user', content: prompt }]),
+        params: { temperature: 0.85, max_tokens: 8000 },
+        // API 调用记录标签（全局 fetch 拦截器读取）；不传会兜底成「用户当时打开的 App」，
+        // 后台任务被标成 Message/群聊 之类，用户看记录一头雾水。
+        meta: { appName: '日程系统', charId: char.id, charName: char.name, purpose: '生成当日日程' },
+        snapshotAt,
+    };
+}
+
+/**
+ * 把模型响应落成这一天的日程并写库，本机直连和云端代跑共用。
+ * `char` 取落地这一刻的角色：家园位置按它当时的房间校验，已删掉的房间不会被写进日程。
+ * 返回 null = 这份不能用，原日程保留；写库出错照常抛出，由调用方决定重试还是算失败。
+ */
+export async function landDailyScheduleResponse(
+    data: unknown,
+    char: CharacterProfile,
+    opts: { date: string; homePrompt: boolean; generatedAt: number; fixed?: RequestedAppointment[] },
+): Promise<DailySchedule | null> {
+    // 与主链路对齐：extractContent 会剥掉思维链模型(<think>...)并回落 reasoning_content，
+    // extractJson 负责去围栏 / 从 prose 里抽 {...} / 修截断 + 尾逗号等多重兜底。
+    // 之前这里手搓 JSON.parse，碰到推理模型的 <think> 前缀会在 "line 1 column 1" 直接炸。
+    const content = extractContent(data);
+    const parsed = extractJson(content);
+    if (!parsed) {
+        console.warn('[Schedule] 无法从模型输出解析出日程 JSON', { length: content.length });
+        return null;
+    }
+    if (!Array.isArray(parsed.slots)) return null;
+    const slots: ScheduleSlot[] = [];
+    for (const s of parsed.slots) {
+        if (typeof s?.activity !== 'string' || !s.activity.trim() || typeof s.startTime !== 'string') continue;
+        const clock = s.startTime.trim().match(/^([01]?\d|2[0-3])[:：]([0-5]?\d)$/);
+        if (!clock) continue;
+        const startTime = `${clock[1].padStart(2, '0')}:${clock[2].padStart(2, '0')}`;
+        if (opts.fixed?.some(f => f.startTime === startTime && f.activity === s.activity)) continue;
+        const homePosition = parseHomePosition(s.homePosition, char);
+        slots.push({
+            startTime,
+            activity: s.activity,
+            description: s.description,
+            emoji: s.emoji,
+            location: homePosition?.kind === 'home' ? char.home3D?.rooms.find(room => room.id === homePosition.roomId)?.name : typeof s.location === 'string' ? s.location : homePosition?.kind === 'away' ? '外出' : undefined,
+            homePosition,
+            innerThought: s.innerThought,
+        });
+    }
+
+    if (slots.length === 0) return null;
+
+    // Sort by time
+    slots.sort((a, b) => a.startTime.localeCompare(b.startTime));
+    if (slots[0].startTime !== UNPLANNED_MIDNIGHT_SLOT.startTime) {
+        slots.unshift({ ...UNPLANNED_MIDNIGHT_SLOT });
+    }
+
+    // Extract flowNarrative
+    let flowNarrative: Record<string, string> | undefined;
+    if (parsed.flowNarrative && typeof parsed.flowNarrative === 'object') {
+        flowNarrative = {};
+        for (const key of ['preDawn', 'morning', 'afternoon', 'evening']) {
+            if (typeof parsed.flowNarrative[key] === 'string' && parsed.flowNarrative[key].trim()) {
+                flowNarrative[key] = parsed.flowNarrative[key].trim();
+            }
+        }
+        if (Object.keys(flowNarrative).length === 0) flowNarrative = undefined;
+    }
+
+    const schedule: DailySchedule = {
+        id: `${char.id}_${opts.date}`,
+        charId: char.id,
+        date: opts.date,
+        slots,
+        generatedAt: opts.generatedAt,
+        flowNarrative,
+    };
+
+    // Missing or stale room IDs must not overwrite a usable old schedule.
+    if (opts.homePrompt && !hasHomeSchedulePositions(schedule, char)) return null;
+    const {submitScheduleHomeVisits}=await import('./homeVisits');
+    await submitScheduleHomeVisits(char,schedule.date,parsed.homeVisits,schedule);
+    // 以落库时继承的头图为准，避免生成期间的换图或清理被旧值覆盖。
+    schedule.coverImage = (await DB.getDailySchedule(char.id, schedule.date))?.coverImage;
+    const currentFixed = contractSlotsForDay(await DB.getContractRecords(char.id), char.id, schedule.date, resolveCharTimeZone(char));
+    return overlayContractSlots(schedule, currentFixed);
+}
+
+async function runDailyScheduleRequestLocally(
+    char: CharacterProfile,
+    apiConfig: ApiConfig,
+    request: DailyScheduleRequest,
+): Promise<DailySchedule | null> {
     try {
         const response = await fetch(`${apiConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiConfig.apiKey}` },
-            body: JSON.stringify({
-                model: apiConfig.model,
-                messages: ContextBuilder.buildCharacterRequest(characterContextInput, [{ role: 'user', content: prompt }]),
-                temperature: 0.85,
-                max_tokens: 8000
-            }),
-            // API 调用记录标签（全局 fetch 拦截器读取）；不传会兜底成「用户当时打开的 App」，
-            // 后台任务被标成 Message/群聊 之类，用户看记录一头雾水。
-            __sullyMeta: { appName: '日程系统', charId: char.id, charName: char.name, purpose: '生成当日日程' },
+            body: JSON.stringify({ model: apiConfig.model, messages: request.messages, ...request.params }),
+            __sullyMeta: request.meta,
         } as RequestInit);
 
         if (!response.ok) {
             console.error('[Schedule] API error:', response.status);
             return null;
         }
-
-        const data = await safeResponseJson(response);
-        // 与主链路对齐：extractContent 会剥掉思维链模型(<think>...)并回落 reasoning_content，
-        // extractJson 负责去围栏 / 从 prose 里抽 {...} / 修截断 + 尾逗号等多重兜底。
-        // 之前这里手搓 JSON.parse，碰到推理模型的 <think> 前缀会在 "line 1 column 1" 直接炸。
-        const content = extractContent(data);
-        const parsed = extractJson(content);
-        if (!parsed) {
-            console.error('[Schedule] Generation failed: 无法从模型输出解析出JSON:', content.slice(0, 200));
-            return null;
-        }
-        const slots: ScheduleSlot[] = (parsed.slots || []).map((s: any) => ({
-            startTime: s.startTime || '00:00',
-            activity: s.activity || '',
-            description: s.description,
-            emoji: s.emoji,
-            location: s.location,
-            innerThought: s.innerThought,
-        })).filter((s: ScheduleSlot) => s.activity);
-
-        if (slots.length === 0) return null;
-
-        // Sort by time
-        slots.sort((a, b) => a.startTime.localeCompare(b.startTime));
-
-        // Extract flowNarrative
-        let flowNarrative: Record<string, string> | undefined;
-        if (parsed.flowNarrative && typeof parsed.flowNarrative === 'object') {
-            flowNarrative = {};
-            for (const key of ['morning', 'afternoon', 'evening']) {
-                if (typeof parsed.flowNarrative[key] === 'string' && parsed.flowNarrative[key].trim()) {
-                    flowNarrative[key] = parsed.flowNarrative[key].trim();
-                }
-            }
-            if (Object.keys(flowNarrative).length === 0) flowNarrative = undefined;
-        }
-
-        const schedule: DailySchedule = {
-            id: `${char.id}_${today}`,
-            charId: char.id,
-            date: today,
-            slots,
-            generatedAt: Date.now(),
-            coverImage,
-            flowNarrative,
-        };
-
-        await DB.saveDailySchedule(schedule);
-        return schedule;
+        const data = await safeResponseJson(response, undefined, { fixedOutputLimit: true });
+        return await landDailyScheduleResponse(data, char, { date: request.date, homePrompt: request.homePrompt, generatedAt: request.snapshotAt, fixed: request.fixed });
     } catch (e) {
         console.error('[Schedule] Generation failed:', e);
         return null;
+    }
+}
+
+/** 只在本机生成（家园设置页这类要当场拿到结果的入口用）。返回 null = 没生成成功，原日程保留。 */
+export async function generateDailyScheduleForChar(
+    char: CharacterProfile,
+    userProfile: UserProfile,
+    apiConfig: ApiConfig,
+    forceRegenerate: boolean = false
+): Promise<DailySchedule | null> {
+
+    // 总开关关闭时直接短路，避免副 API / 兜底调用
+    if (!isScheduleFeatureOn(char)) return null;
+
+    // Check if already exists
+    if (!forceRegenerate) {
+        const existing = await getDailyScheduleForChar(char);
+        if (existing?.generatedAt) return existing;
+    }
+
+    const finish = startContractActivity('正在生成角色日程');
+    try {
+        const request = await buildDailyScheduleRequest(char, userProfile);
+        return await runDailyScheduleRequestLocally(char, apiConfig, request);
+    } catch (e) {
+        console.error('[Schedule] Generation failed:', e);
+        return null;
+    } finally { finish(); }
+}
+
+// ─── 聊天里的生成：按角色的闸门、失败退避、能交云端就交云端 ───
+
+/**
+ * 本机正在生成日程的角色。按角色分开记：聊天组件切角色时是复用的，一个共用标记会让第二个角色直接被跳过。
+ * 云端在飞的那份不在这里，看代跑登记表。
+ */
+const localGenerating = new Set<string>();
+const gateListeners = new Set<() => void>();
+const notifyGate = () => { for (const cb of gateListeners) cb(); };
+
+/** 自动生成失败后，这么久之内不再自动重试（手动重新生成不受限）。一直失败时每次进聊天都重跑会每次扣费。 */
+export const SCHEDULE_RETRY_BACKOFF_MS = 30 * 60_000;
+/**
+ * 角色 + 日历日 → 上次失败的时刻。只放内存：刷新页面后最多多试一次。
+ * 云端失败另有登记表里那条 failed 记录撑过刷新（见 isScheduleRetryBackedOff）。
+ */
+const scheduleFailures = new Map<string, number>();
+
+export const markScheduleGenerationFailed = (charId: string, date: string, at: number = Date.now()): void => {
+    scheduleFailures.set(`${charId}_${date}`, at);
+};
+
+export const isScheduleRetryBackedOff = (charId: string, date: string, now: number = Date.now()): boolean => {
+    const failedAt = scheduleFailures.get(`${charId}_${date}`);
+    if (failedAt !== undefined && now - failedAt < SCHEDULE_RETRY_BACKOFF_MS) return true;
+    const job = getCloudGenJob(charId, 'schedule');
+    return job?.status === 'failed'
+        && (job.context as Partial<ScheduleCloudContext> | null)?.date === date
+        && now - (job.settledAt ?? 0) < SCHEDULE_RETRY_BACKOFF_MS;
+};
+
+/** 这个角色的日程是不是正在生成（本机在跑，或云端有一份在飞）。 */
+export const isScheduleGeneratingFor = (charId: string | null | undefined): boolean =>
+    !!charId && (localGenerating.has(charId) || getCloudGenJob(charId, 'schedule')?.status === 'running');
+
+export const subscribeScheduleGenerating = (cb: () => void): (() => void) => {
+    gateListeners.add(cb);
+    const unsubscribeJobs = subscribeCloudGenJobs(cb);
+    return () => { gateListeners.delete(cb); unsubscribeJobs(); };
+};
+
+/**
+ * 聊天里的日程生成入口：进聊天自动生成（force=false）、手动重新生成和换风格（force=true）。
+ * 能交云端就交云端，交不了在本机生成。
+ *
+ * 返回此刻就能用的日程：已有的，或本机刚生成的。交了云端、这个角色正在生成、退避中、生成失败都返回 null；
+ * 云端那份落地后由 SCHEDULE_LANDED_EVENT 通知界面（见 utils/cloudGen/landers/schedule.ts）。
+ */
+export async function requestDailySchedule(
+    char: CharacterProfile,
+    userProfile: UserProfile,
+    apiConfig: ApiConfig,
+    force: boolean = false,
+): Promise<DailySchedule | null> {
+    if (!isScheduleFeatureOn(char)) return null;
+    let date = getScheduleDateKey(char);
+    if (!force) {
+        const existing = await getDailyScheduleForChar(char);
+        if (existing?.generatedAt) return existing;
+        if (isScheduleRetryBackedOff(char.id, date)) return null;
+    }
+    // 判断和占位之间不能有 await，否则两次同时进来会都通过。
+    if (isScheduleGeneratingFor(char.id)) return null;
+    const finish = startContractActivity('正在生成角色日程');
+    localGenerating.add(char.id);
+    notifyGate();
+    try {
+        const request = await buildDailyScheduleRequest(char, userProfile);
+        date = request.date;
+        const { trySubmitCloudGeneration } = await import('./cloudGen/submit');
+        const context: ScheduleCloudContext = { date: request.date, force, homePrompt: request.homePrompt, ...(request.fixed ? { fixed: request.fixed } : {}) };
+        const outcome = await trySubmitCloudGeneration({
+            purpose: 'schedule',
+            char: { id: char.id, name: char.name },
+            messages: request.messages,
+            params: request.params,
+            api: apiConfig,
+            context,
+            apiMeta: request.meta,
+            snapshotAt: request.snapshotAt,
+        }).catch(error => {
+            console.warn('[Schedule] 交云端出错，改在本机生成', error);
+            return null;
+        });
+        if (outcome?.route === 'cloud' || outcome?.route === 'busy') return null;
+        // 交云端中途出错时登记可能已经写下：那份按在飞算，本机不再生成第二份。
+        if (!outcome && getCloudGenJob(char.id, 'schedule')?.status === 'running') return null;
+        const schedule = await runDailyScheduleRequestLocally(char, apiConfig, request);
+        if (!schedule) markScheduleGenerationFailed(char.id, request.date);
+        return schedule;
+    } catch (e) {
+        console.error('[Schedule] Generation failed:', e);
+        markScheduleGenerationFailed(char.id, date);
+        return null;
+    } finally {
+        finish();
+        localGenerating.delete(char.id);
+        notifyGate();
     }
 }
 
@@ -421,6 +623,7 @@ ${chatSummary}
 
 直接输出独白文本，不要JSON，不要任何包裹。`;
 
+    const finish = startContractActivity('正在更新角色日程独白');
     try {
         const response = await fetch(`${apiConfig.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
             method: 'POST',
@@ -429,7 +632,7 @@ ${chatSummary}
                 model: apiConfig.model,
                 messages: [{ role: 'user', content: prompt }],
                 temperature: 0.85,
-                max_tokens: 500
+                max_tokens: MIN_FIXED_OUTPUT_TOKENS
             }),
             __sullyMeta: { appName: '日程系统', charId: char.id, charName: char.name, purpose: '进化意识流' },
         } as RequestInit);
@@ -439,8 +642,8 @@ ${chatSummary}
             return null;
         }
 
-        const data = await safeResponseJson(response);
-        // extractContent 已剥思维链 + 回落 reasoning_content + trim；这里只再去掉外层引号包裹
+        const data = await safeResponseJson(response, undefined, { fixedOutputLimit: true });
+        // extractContent 已剥思维链 + trim（正文为空时返回空串，不拿思考补）；这里只再去掉外层引号包裹
         let content = extractContent(data).replace(/^["']|["']$/g, '').trim();
 
         if (content.length < 10) return null;
@@ -450,5 +653,5 @@ ${chatSummary}
     } catch (e) {
         console.error('[Schedule/Evolve] Failed:', e);
         return null;
-    }
+    } finally { finish(); }
 }

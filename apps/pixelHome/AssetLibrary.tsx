@@ -12,6 +12,8 @@ import { PixelAssetDB } from './pixelHomeDb';
 import PixelAssetGenerator from './PixelAssetGenerator';
 import { trackEvent } from '../../utils/analytics';
 import { shareOrDownloadBlob } from '../../utils/shareExport';
+import { useConfirmDialog } from '../../hooks/useConfirmDialog';
+import OverflowRow from '../../components/os/OverflowRow';
 
 interface Props {
   assets: PixelAsset[];
@@ -45,6 +47,7 @@ const ROOM_OPTIONS: Array<{ id: MemoryRoom | 'all_rooms'; label: string; tag: st
 ];
 
 const AssetLibrary: React.FC<Props> = ({ assets, onChanged, onSelectAsset, isSelecting }) => {
+  const { requestConfirm, confirmDialog } = useConfirmDialog({ portal: true });
   /** 顶部大 tab：仓库浏览 vs 像素工坊（合并自底部入口，避免混淆） */
   const [subView, setSubView] = useState<'library' | 'workshop'>('library');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -157,12 +160,20 @@ const AssetLibrary: React.FC<Props> = ({ assets, onChanged, onSelectAsset, isSel
 
   // 删除选中
   const handleDeleteSelected = useCallback(async () => {
+    if (selectedIds.size === 0) return;
+    const ok = await requestConfirm({
+      title: `删除选中的 ${selectedIds.size} 件像素素材？`,
+      message: '删除后无法恢复；房间内使用这些素材的家具也会失去对应图像。',
+      confirmText: '确认删除',
+      variant: 'danger',
+    });
+    if (!ok) return;
     for (const id of selectedIds) await PixelAssetDB.delete(id);
     setSelectedIds(new Set());
     setSelectMode(false);
     onChanged();
     trackEvent('批量删除像素素材');
-  }, [selectedIds, onChanged]);
+  }, [selectedIds, onChanged, requestConfirm]);
 
   // 导出
   const handleExportZip = useCallback(async () => {
@@ -250,7 +261,7 @@ const AssetLibrary: React.FC<Props> = ({ assets, onChanged, onSelectAsset, isSel
       </div>
 
       {/* 分类 Tab */}
-      <div className="shrink-0 px-3 py-1.5 flex gap-1 overflow-x-auto no-scrollbar">
+      <OverflowRow wrapperClassName="shrink-0" className="px-3 py-1.5 flex gap-1 overflow-x-auto no-scrollbar" arrowClassName="text-white/70">
         {CATEGORIES.map(cat => {
           const count = cat.id === 'all' ? assets.length : assets.filter(a => a.tags.includes(cat.id)).length;
           if (cat.id !== 'all' && count === 0) return null;
@@ -263,10 +274,10 @@ const AssetLibrary: React.FC<Props> = ({ assets, onChanged, onSelectAsset, isSel
             </button>
           );
         })}
-      </div>
+      </OverflowRow>
 
       {/* 房间 Tab（只是筛选，不代表别的房间就看不到） */}
-      <div className="shrink-0 px-3 py-1 flex gap-1 overflow-x-auto no-scrollbar">
+      <OverflowRow wrapperClassName="shrink-0" className="px-3 py-1 flex gap-1 overflow-x-auto no-scrollbar" arrowClassName="text-white/70">
         <span className="shrink-0 text-[9px] text-slate-500 self-center mr-1">按房间</span>
         {ROOM_OPTIONS.map(r => {
           const count = r.id === 'all_rooms' ? assets.length : assets.filter(a => a.tags.includes(r.tag)).length;
@@ -280,7 +291,7 @@ const AssetLibrary: React.FC<Props> = ({ assets, onChanged, onSelectAsset, isSel
             </button>
           );
         })}
-      </div>
+      </OverflowRow>
 
       {/* 操作栏 */}
       <div className="shrink-0 flex items-center justify-between px-3 py-1 border-b border-slate-700/50">
@@ -298,7 +309,7 @@ const AssetLibrary: React.FC<Props> = ({ assets, onChanged, onSelectAsset, isSel
           {selectMode && selectedIds.size > 0 && (
             <>
               <BatchTagBtn onAdd={batchAddTag} />
-              <button onClick={handleDeleteSelected}
+              <button onClick={() => void handleDeleteSelected()}
                 className="px-2 py-1 rounded text-[10px] font-bold bg-red-700 text-white active:scale-95">删除</button>
             </>
           )}
@@ -401,6 +412,7 @@ const AssetLibrary: React.FC<Props> = ({ assets, onChanged, onSelectAsset, isSel
           })}
         </div>
       </div>
+      {confirmDialog}
     </div>
   );
 };
